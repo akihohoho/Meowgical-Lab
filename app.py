@@ -169,7 +169,7 @@ def show_bot():
         tact = b.number_input('Seconds / move', .1, 30., 2.5)
         cap = c.number_input('Solver cap', 100, 1000000, 60000)
         secs = d.number_input('Solver seconds', 1, 300, 15)
-    st.caption('Bot xét mọi cửa cùng màu có đường kéo hợp lệ. Lời giải tìm được có thể chưa dùng ít nước nhất.')
+    st.caption('Bot xét mọi cửa cùng màu. Khi mô phỏng lượt chơi, bot nhìn trước 1–3 nước tùy nhóm và hạn chế quay lại bàn cũ.')
 
     if st.button('Run bot', type='primary', disabled=not files):
         bar = st.progress(0, text='Đang chạy bot')
@@ -217,7 +217,7 @@ def edit_model():
     st.subheader('Experimental difficulty model');st.write('Score = 100 × tổng(feature × weight) / tổng weight có dữ liệu. Feature chuẩn hóa 0–1; thiếu dữ liệu sẽ bỏ trọng số tương ứng. Không dùng để khẳng định win rate người thật.')
     names=['Bot failure (1 − average win)','Extra optimal moves: clamp((min moves / exits − 1)/2)','Density','Time usage (average moves × tact / limit)','Mechanic count / blocks (clamped)'];new=[st.slider(k,0,100,int(w)) for k,w in zip(names,weights)];
     if st.button('Save weights'):saveconfig('weights',new);st.rerun()
-    st.caption('Trọng số và chuẩn hóa do trợ lý đề xuất, chưa fit playtest. Min moves thiếu sẽ không bị coi là 0.')
+    st.caption('Đây là điểm tham khảo, chưa hiệu chỉnh bằng playtest người thật. Các lượt mô phỏng dùng cách chọn nước khác nhau có thể cho tỷ lệ thắng và điểm khác nhau trên cùng một level.')
 
 def edit_designer_difficulty():
     with st.form('designer_difficulty'):

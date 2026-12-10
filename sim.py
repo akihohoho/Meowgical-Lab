@@ -215,23 +215,69 @@ def search(L, cap, seconds, exit_weight):
                 heapq.heappush(heap,(g+1+exit_weight*remaining_exits(ns),-g-1,next(serial),ns))
     return None,"exhausted",[]
 
-def bot_run(L,max_moves,rng,profile):
-    st=canonical(L.init); choices=[]; seen=Counter(); moves=0
-    while moves<max_moves and not L.done(st):
-        ex=L.all_exits(st); choices.append(len({e[0] for e in ex})); seen[st]+=1
-        if ex:
-            opts=[canonical(L.do_exit(i,d,p,st)) for i,d,p in ex]
-            if profile=="skilled": st=max(rng.sample(opts,min(4,len(opts))),key=lambda q:len({e[0] for e in L.all_exits(q)}))
-            else: st=rng.choice(opts)
-        else:
-            opts=[ns for act,ns in actions(L,st) if act[1] is None]
-            if not opts: return False,moves,choices,True
-            if profile=="beginner": st=rng.choice(opts)
-            else:
-                sample=rng.sample(opts,min(4 if profile=="average" else 10,len(opts)))
-                st=max(sample,key=lambda q: 3*len({e[0] for e in L.all_exits(q)})-seen[q])
-        moves+=1
-    return L.done(st),moves,choices,False
+def preview_moves(L, state, rng, visited, depth, sample_size, beam_width, exit_count):
+    # Look at legal moves from the current board without using the solver's route.
+    beam = [(state, (), 0.0)]
+    best = None
+    best_rank = float("-inf")
+    remaining = remaining_exits(state)
+    for lookahead in range(1, depth + 1):
+        candidates = {}
+        for board, route, penalty in beam:
+            slides = []
+            exits = []
+            for action, next_board in actions(L, board):
+                (slides if action[1] is None else exits).append(next_board)
+            explored_slides = rng.sample(slides, min(sample_size, len(slides)))
+            explored_exits = rng.sample(exits, min(sample_size, len(exits)))
+            for next_board in explored_exits + explored_slides:
+                if next_board == state:
+                    continue
+                next_route = (*route, next_board)
+                next_remaining = remaining_exits(next_board)
+                revisit_penalty = penalty + 3.0 * visited[next_board]
+                rank = (10 * (remaining - next_remaining) + 1.5 * min(3, exit_count(next_board))
+                        - 0.9 * lookahead - revisit_penalty + rng.random() * 1.4)
+                if next_remaining == 0:
+                    return next_route
+                if rank > best_rank:
+                    best_rank = rank
+                    best = next_route
+                if next_board not in candidates or rank > candidates[next_board][2]:
+                    candidates[next_board] = next_route, revisit_penalty, rank
+        if not candidates:
+            break
+        ranked = sorted(candidates.items(), key=lambda item: item[1][2], reverse=True)
+        beam = [(board, route, penalty) for board, (route, penalty, _) in ranked[:beam_width]]
+    return best
+
+
+def bot_run(L, max_moves, rng, profile, exit_count=None):
+    if exit_count is None:
+        exit_count = lambda board: len({i for i, _, _ in L.all_exits(board)})
+    state = canonical(L.init)
+    choices = []
+    visited = Counter()
+    moves = 0
+    depth, sample_size, beam_width = {
+        "beginner": (1, 5, 1),
+        "average": (2, 9, 2),
+        "skilled": (3, 12, 2),
+    }[profile]
+    while moves < max_moves and not L.done(state):
+        plan = preview_moves(L, state, rng, visited, min(depth, max_moves - moves),
+                             sample_size, beam_width, exit_count)
+        if not plan:
+            choices.append(exit_count(state))
+            return False, moves, choices, True
+        # Carry out a short plan instead of changing direction after every drag.
+        for next_state in plan:
+            choices.append(exit_count(state))
+            visited[state] += 1
+            state = next_state
+            moves += 1
+    return L.done(state), moves, choices, False
+
 
 def analyse(path,runs=300,tact=2.5,seed=1,cap=60000,seconds=15):
     with open(path,encoding="utf-8-sig") as f: data=json.load(f)
@@ -249,11 +295,16 @@ def analyse(path,runs=300,tact=2.5,seed=1,cap=60000,seconds=15):
     r["arrow"]=r["arrow_h"]+r["arrow_v"]; r["ice"]=r["ice_block"]+r["ice_door"]
     for c in sorted(colors.keys()|inner.keys()|doors.keys()|set(["Red","Yellow","LightBlue","Purple","LightGreen","Orange","Blue","Green","Pink","Brown","White","Black"])):
         r["block_"+c]=colors[c]; r["layer_"+c]=inner[c]; r["door_"+c]=doors[c]
+    @lru_cache(maxsize=4096)
+    def exit_count(board):
+        return len({i for i, _, _ in L.all_exits(board)})
+
+    r["bot_policy"] = "lookahead_v1"
     any_win=False
     for profile in ("beginner","average","skilled"):
         wins=[]; choices=[]; dead=0
         for _ in range(runs):
-            w,m,ch,d=bot_run(L,limit,rng,profile); choices.extend(ch); dead+=d
+            w,m,ch,d=bot_run(L,limit,rng,profile,exit_count); choices.extend(ch); dead+=d
             if w: wins.append(m)
         any_win|=bool(wins); avg=sum(wins)/len(wins) if wins else None
         r.update({profile+"_win":round(len(wins)/runs,4),profile+"_moves":round(avg,2) if avg is not None else None,profile+"_time":round(avg*tact,2) if avg is not None else None,profile+"_choice":round(sum(choices)/len(choices),2) if choices else None,profile+"_no_move_rate":round(dead/runs,4)})
