@@ -163,24 +163,48 @@ def level_rows():
 def show_bot():
     heading('Bot Simulator', 'Tải level JSON, chạy bot và lưu kết quả vào lịch sử.')
     with st.container(border=True):
-     files = st.file_uploader('Tệp level JSON', type=['json'], accept_multiple_files=True)
-     a, b, c, d = st.columns(4)
-     runs = a.number_input('Runs / profile', 1, 1000, 30)
-     tact = b.number_input('Seconds / move', .1, 30., 2.5)
-     cap = c.number_input('Solver cap', 100, 1000000, 60000)
-     secs = d.number_input('Solver seconds', 1, 300, 15)
-    if st.button('Run bot',type='primary',disabled=not files):
-     bar=st.progress(0, text='Đang chạy bot'); results=[]
-     for i,f in enumerate(files):
-      try:
-       src=f.getvalue().decode('utf-8-sig'); n=int(json.loads(src)['levelNumber']);
-       if not 1<=n<=50: raise ValueError('Level number phải từ 1 đến 50')
-       with tempfile.TemporaryDirectory() as tmp:
-        p=pathlib.Path(tmp)/'level.json';p.write_text(src,encoding='utf-8');r=analyse(str(p),int(runs),float(tact),cap=int(cap),seconds=float(secs))
-       save(r,src);results.append(r);st.write(f'✓ Level {n}: {r["solvable"]}')
-      except Exception as e:st.error(f'{f.name}: {e}')
-      bar.progress((i+1)/len(files), text=f'Đã xử lý {i+1}/{len(files)} tệp')
-     if results:st.dataframe(pd.DataFrame(results),hide_index=True);st.success('Đã lưu kết quả. Mở Overview để xem curve mới.')
+        files = st.file_uploader('Tệp level JSON', type=['json'], accept_multiple_files=True)
+        a, b, c, d = st.columns(4)
+        runs = a.number_input('Runs / profile', 1, 1000, 30)
+        tact = b.number_input('Seconds / move', .1, 30., 2.5)
+        cap = c.number_input('Solver cap', 100, 1000000, 60000)
+        secs = d.number_input('Solver seconds', 1, 300, 15)
+    st.caption('Bot xét mọi cửa cùng màu có đường kéo hợp lệ. Lời giải tìm được có thể chưa dùng ít nước nhất.')
+
+    if st.button('Run bot', type='primary', disabled=not files):
+        bar = st.progress(0, text='Đang chạy bot')
+        results = []
+        for index, file in enumerate(files, start=1):
+            try:
+                src = file.getvalue().decode('utf-8-sig')
+                level = int(json.loads(src)['levelNumber'])
+                if not 1 <= level <= 50:
+                    raise ValueError('Level number phải từ 1 đến 50')
+                with tempfile.TemporaryDirectory() as tmp:
+                    level_file = pathlib.Path(tmp) / 'level.json'
+                    level_file.write_text(src, encoding='utf-8')
+                    result = analyse(str(level_file), int(runs), float(tact),
+                                     cap=int(cap), seconds=float(secs))
+                save(result, src)
+                results.append(result)
+                route = result['solution_moves']
+                if route is not None:
+                    st.success(f'Level {level} · Đã tìm thấy lời giải trong {route} nước.')
+                elif result['solvable'] == 'SOLVABLE':
+                    st.success(f'Level {level} · Bot thắng ít nhất một lượt mô phỏng.')
+                elif result['solvable'] == 'UNSOLVABLE':
+                    st.info(f'Level {level} · Đã xét hết mà chưa tìm được lời giải.')
+                else:
+                    st.info(f'Level {level} · Chưa xác định được lời giải trong giới hạn tìm kiếm.')
+            except Exception as error:
+                st.error(f'{file.name}: {error}')
+            bar.progress(index / len(files), text=f'Đã xử lý {index}/{len(files)} tệp')
+        if results:
+            st.dataframe(pd.DataFrame(results), hide_index=True, column_config={
+                'solution_moves': 'Số nước của lời giải tìm được',
+                'min_moves': 'Số nước tối thiểu đã xác nhận',
+            })
+            st.success('Đã lưu kết quả. Mở Overview để xem biểu đồ mới.')
 
 
 def show_level_analysis():

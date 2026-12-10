@@ -5,6 +5,7 @@ Solution path: [zero-based block index, zero-based door index or null, [x,y]].
 """
 import json, sys, os, random, heapq, glob, csv, itertools, time
 from collections import Counter
+from functools import lru_cache
 
 DIRS = {"Down": (0, -1), "Up": (0, 1), "Left": (-1, 0), "Right": (1, 0)}
 STEP = [(1, 0), (-1, 0), (0, 1), (0, -1)]
@@ -92,30 +93,42 @@ class Level:
         if not self.movable(i, st):
             return []
         reach = reach if reach is not None else self.reachable(i, st)
+        others = {cell for j, block in enumerate(st[0]) if j != i and block[0]
+                  for cell in self.cells(j, block[1])}
         out = []
-        for d in range(len(self.doors)):
-            if not self.can_pass(i, d, st):
+        for door_index, door in enumerate(self.doors):
+            if not self.can_pass(i, door_index, st):
                 continue
-            dx, dy = DIRS[self.doors[d]["direction"]]
-            axis, lo, hi = self.dspan[d]
-            for p in reach:
-                cs = self.cells(i, p)
-                if axis == "x":
-                    if not all(lo <= c[0] <= hi for c in cs): continue
-                else:
-                    if not all(lo <= c[1] <= hi for c in cs): continue
-                ax = self.axis[i]
-                if (ax == "Horizontal" and dy) or (ax == "Vertical" and dx): continue
-                # Door pos is the first non-playable cell of its opening.
-                door = self.doors[d]
-                plane = door["pos"]["x" if dx else "y"]
-                front = max(c[0 if dx else 1] for c in cs) if dx+dy>0 else min(c[0 if dx else 1] for c in cs)
-                if front + dx + dy != plane: continue
-                # Every occupied lane must lead to the opening without crossing another block.
-                others = {c for j,b in enumerate(st[0]) if j!=i and b[0] for c in self.cells(j,b[1])}
-                if any((c[0]+dx*k,c[1]+dy*k) in others for c in cs for k in range(1,abs(plane-c[0 if dx else 1])+1)): continue
-                out.append((d, p))
+            dx, dy = DIRS[door["direction"]]
+            axis = self.axis[i]
+            if (axis == "Horizontal" and dy) or (axis == "Vertical" and dx):
+                continue
+            for pos in sorted(reach):
+                corridor = self.exit_corridor(i, door_index, pos)
+                if corridor is not None and others.isdisjoint(corridor):
+                    out.append((door_index, pos))
         return out
+
+    @lru_cache(maxsize=16384)
+    def exit_corridor(self, i, door_index, pos):
+        """Match Level Tool Play: each lane must reach this door before leaving the board."""
+        door = self.doors[door_index]
+        dx, dy = DIRS[door["direction"]]
+        axis, low, high = self.dspan[door_index]
+        cross = 0 if axis == "x" else 1
+        forward = 1 - cross
+        plane = door["pos"]["y" if dy else "x"]
+        corridor = set()
+        for cell in self.cells(i, pos):
+            if not low <= cell[cross] <= high:
+                return None
+            x, y = cell[0] + dx, cell[1] + dy
+            while 0 <= x < self.W and 0 <= y < self.H and (x, y) not in self.blocked:
+                corridor.add((x, y))
+                x, y = x + dx, y + dy
+            if (x, y)[forward] != plane:
+                return None
+        return frozenset(corridor)
 
     def do_exit(self, i, d, p, st):
         blk = list(st[0])
@@ -131,7 +144,7 @@ class Level:
             a2, p2, c2, l2, ic2, lk2 = b
             if a2:
                 if ic2 > 0: ic2 -= 1
-                if self.key[i] and (lay or not self.blocks[i].get("hasLayer")) and self.lockid[j] == self.key[i] and lk2 > 0 and j != i:
+                if self.key[i] and not lay and self.lockid[j] == self.key[i] and lk2 > 0 and j != i:
                     lk2 -= 1
                 blk[j] = (a2, p2, c2, l2, ic2, lk2)
         dice = tuple(max(0, v - 1) if v > 0 else 0 for v in st[1])
@@ -172,7 +185,18 @@ def actions(L,st):
         for p in sorted(reach):
             if p!=st[0][i][1]: yield (i,None,p), canonical(L.do_move(i,p,st))
 
-def solve(L,cap=60000,seconds=15):
+def solve(L, cap=60000, seconds=15):
+    # Try the optimal search on small boards first. Reserve most of the budget for
+    # finding a playable route when the number of equal-cost positions explodes.
+    quick_cap = max(1, cap // 5)
+    quick_seconds = seconds / 5
+    moves, status, path = search(L, quick_cap, quick_seconds, exit_weight=1)
+    if status != "cap":
+        return moves, status, path
+    return search(L, cap - quick_cap, seconds - quick_seconds, exit_weight=8)
+
+
+def search(L, cap, seconds, exit_weight):
     start=canonical(L.init); serial=itertools.count(); heap=[(remaining_exits(start),0,next(serial),start)]
     best={start:0}; parent={}; expanded=0; deadline=time.monotonic()+seconds
     while heap:
@@ -182,13 +206,13 @@ def solve(L,cap=60000,seconds=15):
             path=[]
             while st in parent:
                 st,act=parent[st]; path.append(act)
-            return g,"exact",path[::-1]
+            return len(path), ("exact" if exit_weight == 1 else "found"), path[::-1]
         if expanded>=cap or time.monotonic()>deadline or len(best)>200000: return None,"cap",[]
         expanded+=1
         for act,ns in actions(L,st):
             if g+1<best.get(ns,float("inf")):
                 best[ns]=g+1; parent[ns]=(st,act)
-                heapq.heappush(heap,(g+1+remaining_exits(ns),-g-1,next(serial),ns))
+                heapq.heappush(heap,(g+1+exit_weight*remaining_exits(ns),-g-1,next(serial),ns))
     return None,"exhausted",[]
 
 def bot_run(L,max_moves,rng,profile):
@@ -218,10 +242,10 @@ def analyse(path,runs=300,tact=2.5,seed=1,cap=60000,seconds=15):
         cells=L.cells(i,L.init[0][i][1])
         if not cells or len(set(cells))!=len(cells) or any(c in occupied or c in L.blocked or not (0<=c[0]<L.W and 0<=c[1]<L.H) for c in cells): raise ValueError(f"Invalid block {i}")
         occupied.update(cells)
-    mm,how,path_moves=solve(L,cap,seconds); limit=max(0,int(L.time_limit/tact)); B=L.blocks; D=L.doors
+    solution_moves,how,path_moves=solve(L,cap,seconds); mm=solution_moves if how=="exact" else None; limit=max(0,int(L.time_limit/tact)); B=L.blocks; D=L.doors
     colors=Counter(b["color"] for b in B); inner=Counter(b["innerColor"] for b in B if b.get("hasLayer")); doors=Counter(d["color"] for d in D)
     playable=L.W*L.H-len(L.blocked)
-    r=dict(level=L.name,levelNumber=data.get("levelNumber"),blocks=len(B),doors=len(D),colors=len(colors.keys()|inner.keys()),board=f"{L.W}x{L.H}",width=L.W,height=L.H,playable_cells=playable,blocked_cells=len(L.blocked),occupied_cells=len(occupied),density=round(len(occupied)/playable,4),timeLimit=L.time_limit,solver=how,min_moves=mm,solution_path=json.dumps(path_moves) if mm is not None else None,slack=round(L.time_limit/(mm*tact),2) if mm else None,required_exits=remaining_exits(L.init),layer=sum(bool(b.get("hasLayer")) for b in B),arrow_h=L.axis.count("Horizontal"),arrow_v=L.axis.count("Vertical"),ice_block=sum(b.get("iceCount",0)>0 for b in B),ice_door=sum(d.get("iceCount",0)>0 for d in D),ice_count=sum(b.get("iceCount",0) for b in B+D),magic=sum(bool(b.get("isMagic")) for b in B),magic_door=sum(bool(d.get("isMagic")) for d in D),key=sum(bool(b.get("isKey")) for b in B),lock=sum(b.get("lockCount",0)>0 for b in B),lock_count=sum(b.get("lockCount",0) for b in B),runs_per_profile=runs,tact=tact)
+    r=dict(level=L.name,levelNumber=data.get("levelNumber"),blocks=len(B),doors=len(D),colors=len(colors.keys()|inner.keys()),board=f"{L.W}x{L.H}",width=L.W,height=L.H,playable_cells=playable,blocked_cells=len(L.blocked),occupied_cells=len(occupied),density=round(len(occupied)/playable,4),timeLimit=L.time_limit,solver=how,min_moves=mm,solution_moves=solution_moves,solution_path=json.dumps(path_moves) if solution_moves is not None else None,slack=round(L.time_limit/(mm*tact),2) if mm else None,required_exits=remaining_exits(L.init),layer=sum(bool(b.get("hasLayer")) for b in B),arrow_h=L.axis.count("Horizontal"),arrow_v=L.axis.count("Vertical"),ice_block=sum(b.get("iceCount",0)>0 for b in B),ice_door=sum(d.get("iceCount",0)>0 for d in D),ice_count=sum(b.get("iceCount",0) for b in B+D),magic=sum(bool(b.get("isMagic")) for b in B),magic_door=sum(bool(d.get("isMagic")) for d in D),key=sum(bool(b.get("isKey")) for b in B),lock=sum(b.get("lockCount",0)>0 for b in B),lock_count=sum(b.get("lockCount",0) for b in B),runs_per_profile=runs,tact=tact)
     r["arrow"]=r["arrow_h"]+r["arrow_v"]; r["ice"]=r["ice_block"]+r["ice_door"]
     for c in sorted(colors.keys()|inner.keys()|doors.keys()|set(["Red","Yellow","LightBlue","Purple","LightGreen","Orange","Blue","Green","Pink","Brown","White","Black"])):
         r["block_"+c]=colors[c]; r["layer_"+c]=inner[c]; r["door_"+c]=doors[c]
@@ -233,7 +257,7 @@ def analyse(path,runs=300,tact=2.5,seed=1,cap=60000,seconds=15):
             if w: wins.append(m)
         any_win|=bool(wins); avg=sum(wins)/len(wins) if wins else None
         r.update({profile+"_win":round(len(wins)/runs,4),profile+"_moves":round(avg,2) if avg is not None else None,profile+"_time":round(avg*tact,2) if avg is not None else None,profile+"_choice":round(sum(choices)/len(choices),2) if choices else None,profile+"_no_move_rate":round(dead/runs,4)})
-    r.update(solvable="SOLVABLE" if mm is not None or any_win else "UNSOLVABLE" if how=="exhausted" else "UNKNOWN",mc_win=r["average_win"],mc_moves=r["average_moves"],choice_avg=r["average_choice"])
+    r.update(solvable="SOLVABLE" if solution_moves is not None or any_win else "UNSOLVABLE" if how=="exhausted" else "UNKNOWN",mc_win=r["average_win"],mc_moves=r["average_moves"],choice_avg=r["average_choice"])
     return r
 
 def main():
