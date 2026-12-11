@@ -123,45 +123,112 @@ def difficulty_chart(height):
         curve['Bot estimate'] = curve.Level.map(results['Predicted'])
         curve['Bot failure %'] = 100 * (1 - curve.Level.map(results['average_win']))
 
-    chart_data = curve.melt(id_vars=['Level', 'JSON label'], var_name='Series', value_name='Score')
-    chart_data['Value'] = [
-        label if series == 'JSON difficulty' else f'{score:.1f}'
-        for label, series, score in zip(chart_data['JSON label'], chart_data.Series, chart_data.Score)
+    names = ['JSON difficulty', 'Designer target', 'Bot estimate', 'Bot failure %']
+    colors = ['#2359b8', '#7649c5', '#16817a', '#b16628']
+    dashes = ['9 3 2 3', '', '5 3', '2 3']
+    curves = [
+        dict(name=name, color=color, dash=dash,
+             scores=[None if pd.isna(value) else float(value)
+                     for value in curve.get(name, [None] * len(curve))])
+        for name, color, dash in zip(names, colors, dashes)
     ]
-    series = ['JSON difficulty', 'Designer target', 'Bot estimate', 'Bot failure %']
-    selected = alt.selection_point(name='highlight_series', fields=['Series'],
-                                   bind='legend', on='click', clear='dblclick', toggle=False)
-    colors = alt.Scale(domain=series, range=['#2359b8', '#7649c5', '#16817a', '#b16628'])
-    color = alt.Color('Series:N', title=None, scale=colors,
-                      legend=alt.Legend(orient='top', symbolStrokeWidth=3))
-    base = alt.Chart(chart_data).encode(
-        x=alt.X('Level:Q', scale=alt.Scale(domain=[1, 50]),
-                axis=alt.Axis(tickMinStep=1, grid=False)),
-        y=alt.Y('Score:Q', scale=alt.Scale(domain=[0, 100]), title='Score / %'),
-        color=color,
-    ).transform_filter('isValid(datum.Score)')
-    lines = base.properties(name='difficulty_lines').mark_line().encode(
-        opacity=alt.condition(selected, alt.value(1), alt.value(.18)),
-        strokeWidth=alt.condition(selected, alt.value(4), alt.value(2), empty=False),
-        strokeDash=alt.StrokeDash('Series:N', legend=None, scale=alt.Scale(
-            domain=series, range=[[9, 3, 2, 3], [1, 0], [5, 3], [2, 3]],
-        )),
-    ).add_params(selected)
-    points = base.mark_circle(size=18).encode(
-        y=alt.Y('Score:Q', scale=alt.Scale(domain=[0, 100]), axis=None),
-        color=alt.Color('Series:N', scale=colors,
-                        legend=alt.Legend(orient='top', symbolStrokeWidth=3), title=None),
-        opacity=alt.condition(selected, alt.value(.75), alt.value(.12)),
-        tooltip=[alt.Tooltip('Level:Q', format='d'), 'Series:N', 'Value:N', 'JSON label:N'],
-    )
-    tiers = alt.Chart(pd.DataFrame({'Score': [0, 50, 100]})).mark_point(opacity=0).encode(
-        y=alt.Y('Score:Q', title='Độ khó trong JSON', scale=alt.Scale(domain=[0, 100]),
-                axis=alt.Axis(orient='right', values=[0, 50, 100], grid=False,
-                              labelExpr="datum.value === 0 ? 'Easy' : datum.value === 50 ? 'Hard' : 'Super Hard'")),
-    )
-    chart = alt.layer(lines, points, tiers).resolve_scale(y='independent')
-    st.altair_chart(chart.properties(height=height), width='stretch')
-    st.caption('Bấm vào đường hoặc tên trong chú giải để làm nổi bật. Bấm đúp để hiện rõ tất cả.')
+    from streamlit.components.v1 import html
+    payload = json.dumps(curves)
+    html("""
+    <style>
+      body { margin:0; color:#51485e; font:14px system-ui,sans-serif }
+      nav { display:flex; flex-wrap:wrap; gap:4px 10px; padding:4px 0 10px }
+      button { background:transparent; border:1px solid transparent; border-radius:5px;
+               color:inherit; cursor:pointer; font:inherit; padding:4px 6px }
+      button[aria-pressed=true] { border-color:currentColor; font-weight:700 }
+      svg { display:block; width:100%; overflow:visible }
+      .curve { cursor:pointer; transition:opacity .15s }
+    </style>
+    <nav aria-label="Chọn đường biểu đồ"></nav>
+    <svg role="img" aria-label="Độ khó level theo JSON, điểm mục tiêu và kết quả bot"></svg>
+    <script>
+    const series = """ + payload + """;
+    const nav = document.querySelector('nav');
+    const svg = document.querySelector('svg');
+    const height = """ + str(height) + """;
+    const ns = 'http://www.w3.org/2000/svg';
+    let selected = null;
+    const groups = [];
+    const buttons = [];
+    function append(parent, tag, attributes, label) {
+      const element = document.createElementNS(ns, tag);
+      Object.entries(attributes).forEach(([name, value]) => element.setAttribute(name, value));
+      if (label) element.textContent = label;
+      parent.append(element);
+      return element;
+    }
+    function focusCurve(index) {
+      selected = index;
+      groups.forEach(({group, line}, i) => {
+        group.style.opacity = index === null || index === i ? '1' : '.17';
+        line.setAttribute('stroke-width', index === i ? '4.5' : '2.5');
+        buttons[i].setAttribute('aria-pressed', index === i);
+      });
+      if (index !== null) svg.append(groups[index].group);
+    }
+    series.forEach(({name, color}, index) => {
+      const button = document.createElement('button');
+      button.textContent = '● ' + name;
+      button.style.color = color;
+      button.onclick = () => focusCurve(selected === index ? null : index);
+      nav.append(button);
+      buttons.push(button);
+    });
+    function draw() {
+      const width = Math.max(300, svg.clientWidth);
+      const left = 35, right = width - 76, top = 16, bottom = height - 30;
+      svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+      svg.style.height = height + 'px';
+      svg.replaceChildren();
+      groups.length = 0;
+      const x = index => left + index / 49 * (right - left);
+      const y = score => bottom - score / 100 * (bottom - top);
+      const label = (value, px, py, anchor) => append(svg, 'text',
+        {x:px, y:py, fill:'currentColor', 'font-size':11, 'text-anchor':anchor}, value);
+      for (let value = 0; value <= 100; value += 20) {
+        append(svg, 'line', {x1:left, x2:right, y1:y(value), y2:y(value), stroke:'#e4deeb'});
+        label(value.toString(), left - 7, y(value) + 4, 'end');
+      }
+      ['Easy', 'Hard', 'Super Hard'].forEach((tier, index) =>
+        label(tier, right + 7, y(index * 50) + 4, 'start'));
+      [0, 9, 19, 29, 39, 49].forEach(index =>
+        label((index + 1).toString(), x(index), bottom + 20, 'middle'));
+      series.forEach(({name, color, dash, scores}, index) => {
+        const group = append(svg, 'g', {class:'curve', 'aria-label':name});
+        let path = '', connected = false;
+        scores.forEach((score, level) => {
+          if (score === null) { connected = false; return; }
+          path += `${connected ? 'L' : 'M'} ${x(level)} ${y(score)} `;
+          connected = true;
+        });
+        const line = append(group, 'path', {d:path, fill:'none', stroke:color, 'stroke-dasharray':dash,
+                                            'pointer-events':'none'});
+        const hit = append(group, 'path', {d:path, fill:'none', stroke:'transparent', 'stroke-width':12,
+                                           'pointer-events':'stroke'});
+        hit.onclick = () => focusCurve(index);
+        scores.forEach((score, level) => {
+          if (score === null) return;
+          const point = append(group, 'circle', {cx:x(level), cy:y(score), r:5, fill:'transparent'});
+          const value = index === 0 ? ['Easy', 'Hard', 'Super Hard'][score / 50] :
+            score.toFixed(1) + (index === 3 ? '%' : '');
+          append(point, 'title', {}, `Level ${level + 1} · ${name} · ${value}`);
+          point.onclick = () => focusCurve(index);
+        });
+        svg.ondblclick = () => focusCurve(null);
+        groups.push({group, line});
+      });
+      focusCurve(selected);
+    }
+    new ResizeObserver(draw).observe(document.body);
+    draw();
+    </script>
+    """, height=height + 80)
+    st.caption('Bấm vào đường hoặc tên trong chú giải để làm nổi bật. Bấm đúp trên biểu đồ để hiện rõ tất cả.')
 
 
 def show_overview():
