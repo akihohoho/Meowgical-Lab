@@ -131,34 +131,35 @@ def difficulty_chart(height):
     series = ['JSON difficulty', 'Designer target', 'Bot estimate', 'Bot failure %']
     selected = alt.selection_point(name='highlight_series', fields=['Series'],
                                    bind='legend', on='click', clear='dblclick', toggle=False)
-    nearest = alt.selection_point(fields=['Level'], nearest=True, on='pointerover',
-                                  clear='pointerout', empty=False)
-    color = alt.Color('Series:N', title=None, scale=alt.Scale(
-        domain=series, range=['#2359b8', '#7649c5', '#16817a', '#b16628'],
-    ), legend=alt.Legend(orient='top', symbolStrokeWidth=3))
+    colors = alt.Scale(domain=series, range=['#2359b8', '#7649c5', '#16817a', '#b16628'])
+    color = alt.Color('Series:N', title=None, scale=colors,
+                      legend=alt.Legend(orient='top', symbolStrokeWidth=3))
     base = alt.Chart(chart_data).encode(
         x=alt.X('Level:Q', scale=alt.Scale(domain=[1, 50]),
                 axis=alt.Axis(tickMinStep=1, grid=False)),
         y=alt.Y('Score:Q', scale=alt.Scale(domain=[0, 100]), title='Score / %'),
         color=color,
     ).transform_filter('isValid(datum.Score)')
-    lines = base.mark_line().encode(
+    lines = base.properties(name='difficulty_lines').mark_line().encode(
         opacity=alt.condition(selected, alt.value(1), alt.value(.18)),
         strokeWidth=alt.condition(selected, alt.value(4), alt.value(2), empty=False),
         strokeDash=alt.StrokeDash('Series:N', legend=None, scale=alt.Scale(
             domain=series, range=[[9, 3, 2, 3], [1, 0], [5, 3], [2, 3]],
         )),
     ).add_params(selected)
-    points = base.mark_circle(size=64).encode(
-        opacity=alt.condition(nearest & selected, alt.value(1), alt.value(0)),
+    points = base.mark_circle(size=18).encode(
+        y=alt.Y('Score:Q', scale=alt.Scale(domain=[0, 100]), axis=None),
+        color=alt.Color('Series:N', scale=colors,
+                        legend=alt.Legend(orient='top', symbolStrokeWidth=3), title=None),
+        opacity=alt.condition(selected, alt.value(.75), alt.value(.12)),
         tooltip=[alt.Tooltip('Level:Q', format='d'), 'Series:N', 'Value:N', 'JSON label:N'],
-    ).add_params(nearest)
+    )
     tiers = alt.Chart(pd.DataFrame({'Score': [0, 50, 100]})).mark_point(opacity=0).encode(
         y=alt.Y('Score:Q', title='Độ khó trong JSON', scale=alt.Scale(domain=[0, 100]),
                 axis=alt.Axis(orient='right', values=[0, 50, 100], grid=False,
                               labelExpr="datum.value === 0 ? 'Easy' : datum.value === 50 ? 'Hard' : 'Super Hard'")),
     )
-    chart = alt.layer(alt.layer(lines, points), tiers).resolve_scale(y='independent')
+    chart = alt.layer(lines, points, tiers).resolve_scale(y='independent')
     st.altair_chart(chart.properties(height=height), width='stretch')
     st.caption('Bấm vào đường hoặc tên trong chú giải để làm nổi bật. Bấm đúp để hiện rõ tất cả.')
 
