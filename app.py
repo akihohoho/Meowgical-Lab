@@ -66,17 +66,29 @@ def parse_csv(data):
  return out
 TARGET=[12,16,20,25,32,56,16,25,32,39,30,58,45,90,18,42,8,23,62,42,35,38,58,79,20,31,39,48,65,38,49,58,64,83,23,35,45,53,69,42,53,62,69,87,26,43,72,58,98,48]
 HARD=[12,19,29,39,47]; SH=[14,24,34,44,49]; TUTOR={7:'Arrow',15:'Layer',25:'Ice',35:'Magic',45:'Key/Lock'}
-weights=config('weights',[30,25,20,15,10]); target=config('target',TARGET)
+weights=config('weights_v2',[35,30,20,15]); target=config('target',TARGET)
 tag_options=['Normal','Hard','Super Hard']
 tags=config('designer_tags',['Super Hard' if n in SH else 'Hard' if n in HARD else 'Normal' for n in range(1,51)])
 def features(r):
+ """Four 0-1 features. Bot failure uses all three player profiles (average counts twice);
+ route and time use the shortest known solution, so a replayed level still counts."""
  def v(k):
   x=r.get(k);return float(x) if x is not None and pd.notna(x) else None
- win=v('average_win'); moves=v('min_moves'); exits=v('required_exits'); den=v('density'); b=v('blocks'); tm=v('timeLimit'); tact=v('tact'); avg=v('average_moves')
- return [None if win is None else 1-win,None if moves is None or not exits else min(1,max(0,(moves/exits-1)/2)),None if den is None else min(1,den),None if not tm or tact is None or avg is None else min(1,avg*tact/tm),None if not b else min(1,sum(v(k) or 0 for k in ['arrow','layer','ice','magic','lock'])/b)]
+ wins=[x for x in (v('beginner_win'),v('average_win'),v('average_win'),v('skilled_win')) if x is not None]
+ if not wins and v('average_win') is not None: wins=[v('average_win')]
+ moves=v('min_moves') or v('solution_moves'); exits=v('required_exits'); tm=v('timeLimit'); tact=v('tact')
+ clamp=lambda x:min(1,max(0,x))
+ families=sum(1 for k in (('arrow',),('layer',),('ice',),('magic',),('lock','key')) if any((v(x) or 0)>0 for x in k))
+ tutorial=int(r.get('levelNumber') or 0) in TUTOR
+ return [None if not wins else 1-sum(wins)/len(wins),
+         None if moves is None or not exits else clamp((moves/exits-1)/2.5),
+         None if moves is None or not tm or tact is None else clamp(moves*tact/tm),
+         0.0 if tutorial else clamp(families/3)]
 def score(r):
- if r.get('solvable') != 'SOLVABLE' or pd.isna(r.get('average_win')): return None
- f=features(r); pairs=[(a,w) for a,w in zip(f,weights) if a is not None and w>0]; return round(100*sum(a*w for a,w in pairs)/sum(w for a,w in pairs),2) if pairs else None
+ if r.get('solvable') != 'SOLVABLE': return None
+ f=features(r)
+ if f[0] is None: return None
+ pairs=[(a,w) for a,w in zip(f,weights) if a is not None and w>0]; return round(100*sum(a*w for a,w in pairs)/sum(w for a,w in pairs),2) if pairs else None
 
 st.html("""<style>
   .block-container {max-width: 1370px; padding-top: 3rem; padding-bottom: 4rem;}
@@ -111,124 +123,35 @@ def heading(title, detail):
 
 def difficulty_chart(height):
     curve = pd.DataFrame({'Level': range(1, 51), 'Designer target': target})
-    json_labels = {'Easy': 'Easy', 'Hard': 'Hard', 'SuperHard': 'Super Hard'}
-    json_tiers = {'Easy': 0, 'Hard': 50, 'Super Hard': 100}
-    curve['JSON label'] = curve.Level.map({
-        n: json_labels.get(json.loads(source).get('difficulty'))
-        for n, source in stored_sources().items()
-    })
-    curve['JSON difficulty'] = curve['JSON label'].map(json_tiers)
     if not latest.empty:
         results = latest.set_index('levelNumber')
         curve['Bot estimate'] = curve.Level.map(results['Predicted'])
         curve['Bot failure %'] = 100 * (1 - curve.Level.map(results['average_win']))
 
-    names = ['JSON difficulty', 'Designer target', 'Bot estimate', 'Bot failure %']
-    colors = ['#2359b8', '#7649c5', '#16817a', '#b16628']
-    dashes = ['9 3 2 3', '', '5 3', '2 3']
-    curves = [
-        dict(name=name, color=color, dash=dash,
-             scores=[None if pd.isna(value) else float(value)
-                     for value in curve.get(name, [None] * len(curve))])
-        for name, color, dash in zip(names, colors, dashes)
-    ]
-    from streamlit.components.v1 import html
-    payload = json.dumps(curves)
-    html("""
-    <style>
-      body { margin:0; color:#51485e; font:14px system-ui,sans-serif }
-      nav { display:flex; flex-wrap:wrap; gap:4px 10px; padding:4px 0 10px }
-      button { background:transparent; border:1px solid transparent; border-radius:5px;
-               color:inherit; cursor:pointer; font:inherit; padding:4px 6px }
-      button[aria-pressed=true] { border-color:currentColor; font-weight:700 }
-      svg { display:block; width:100%; overflow:visible }
-      .curve { cursor:pointer; transition:opacity .15s }
-    </style>
-    <nav aria-label="Chọn đường biểu đồ"></nav>
-    <svg role="img" aria-label="Độ khó level theo JSON, điểm mục tiêu và kết quả bot"></svg>
-    <script>
-    const series = """ + payload + """;
-    const nav = document.querySelector('nav');
-    const svg = document.querySelector('svg');
-    const height = """ + str(height) + """;
-    const ns = 'http://www.w3.org/2000/svg';
-    let selected = null;
-    const groups = [];
-    const buttons = [];
-    function append(parent, tag, attributes, label) {
-      const element = document.createElementNS(ns, tag);
-      Object.entries(attributes).forEach(([name, value]) => element.setAttribute(name, value));
-      if (label) element.textContent = label;
-      parent.append(element);
-      return element;
-    }
-    function focusCurve(index) {
-      selected = index;
-      groups.forEach(({group, line}, i) => {
-        group.style.opacity = index === null || index === i ? '1' : '.17';
-        line.setAttribute('stroke-width', index === i ? '4.5' : '2.5');
-        buttons[i].setAttribute('aria-pressed', index === i);
-      });
-      if (index !== null) svg.append(groups[index].group);
-    }
-    series.forEach(({name, color}, index) => {
-      const button = document.createElement('button');
-      button.textContent = '● ' + name;
-      button.style.color = color;
-      button.onclick = () => focusCurve(selected === index ? null : index);
-      nav.append(button);
-      buttons.push(button);
-    });
-    function draw() {
-      const width = Math.max(300, svg.clientWidth);
-      const left = 35, right = width - 76, top = 16, bottom = height - 30;
-      svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
-      svg.style.height = height + 'px';
-      svg.replaceChildren();
-      groups.length = 0;
-      const x = index => left + index / 49 * (right - left);
-      const y = score => bottom - score / 100 * (bottom - top);
-      const label = (value, px, py, anchor) => append(svg, 'text',
-        {x:px, y:py, fill:'currentColor', 'font-size':11, 'text-anchor':anchor}, value);
-      for (let value = 0; value <= 100; value += 20) {
-        append(svg, 'line', {x1:left, x2:right, y1:y(value), y2:y(value), stroke:'#e4deeb'});
-        label(value.toString(), left - 7, y(value) + 4, 'end');
-      }
-      ['Easy', 'Hard', 'Super Hard'].forEach((tier, index) =>
-        label(tier, right + 7, y(index * 50) + 4, 'start'));
-      [0, 9, 19, 29, 39, 49].forEach(index =>
-        label((index + 1).toString(), x(index), bottom + 20, 'middle'));
-      series.forEach(({name, color, dash, scores}, index) => {
-        const group = append(svg, 'g', {class:'curve', 'aria-label':name});
-        let path = '', connected = false;
-        scores.forEach((score, level) => {
-          if (score === null) { connected = false; return; }
-          path += `${connected ? 'L' : 'M'} ${x(level)} ${y(score)} `;
-          connected = true;
-        });
-        const line = append(group, 'path', {d:path, fill:'none', stroke:color, 'stroke-dasharray':dash,
-                                            'pointer-events':'none'});
-        const hit = append(group, 'path', {d:path, fill:'none', stroke:'transparent', 'stroke-width':12,
-                                           'pointer-events':'stroke'});
-        hit.onclick = () => focusCurve(index);
-        scores.forEach((score, level) => {
-          if (score === null) return;
-          const point = append(group, 'circle', {cx:x(level), cy:y(score), r:5, fill:'transparent'});
-          const value = index === 0 ? ['Easy', 'Hard', 'Super Hard'][score / 50] :
-            score.toFixed(1) + (index === 3 ? '%' : '');
-          append(point, 'title', {}, `Level ${level + 1} · ${name} · ${value}`);
-          point.onclick = () => focusCurve(index);
-        });
-        svg.ondblclick = () => focusCurve(null);
-        groups.push({group, line});
-      });
-      focusCurve(selected);
-    }
-    new ResizeObserver(draw).observe(document.body);
-    draw();
-    </script>
-    """, height=height + 80)
-    st.caption('Bấm vào đường hoặc tên trong chú giải để làm nổi bật. Bấm đúp trên biểu đồ để hiện rõ tất cả.')
+    chart_data = curve.melt(id_vars='Level', var_name='Series', value_name='Score')
+    nearest = alt.selection_point(fields=['Level'], nearest=True, on='pointerover',
+                                  clear='pointerout', empty=False)
+    color = alt.Color('Series:N', title=None, scale=alt.Scale(
+        domain=['Designer target', 'Bot estimate', 'Bot failure %'],
+        range=['#7649c5', '#16817a', '#b16628'],
+    ), legend=alt.Legend(orient='top', symbolStrokeWidth=3))
+    base = alt.Chart(chart_data).encode(
+        x=alt.X('Level:Q', scale=alt.Scale(domain=[1, 50]),
+                axis=alt.Axis(tickMinStep=1, grid=False)),
+        y=alt.Y('Score:Q', scale=alt.Scale(domain=[0, 100]), title='Score / %'),
+        color=color,
+    ).transform_filter('isValid(datum.Score)')
+    lines = base.mark_line(strokeWidth=2.6).encode(
+        strokeDash=alt.StrokeDash('Series:N', legend=None, scale=alt.Scale(
+            domain=['Designer target', 'Bot estimate', 'Bot failure %'],
+            range=[[1, 0], [5, 3], [2, 3]],
+        )),
+    )
+    points = base.mark_circle(size=64).encode(
+        opacity=alt.condition(nearest, alt.value(1), alt.value(0)),
+        tooltip=[alt.Tooltip('Level:Q', format='d'), 'Series:N', alt.Tooltip('Score:Q', format='.1f')],
+    ).add_params(nearest)
+    st.altair_chart((lines + points).properties(height=height), width='stretch')
 
 
 def show_overview():
@@ -237,8 +160,7 @@ def show_overview():
         ('Levels tested', f'{len(latest)}/50'),
         ('Solvable', int(latest.solvable.eq('SOLVABLE').sum()) if len(latest) else 0),
         ('Test versions', len(h)),
-        ('Super Hard (JSON)', sum(json.loads(source).get('difficulty') == 'SuperHard'
-                                 for source in stored_sources().values())),
+        ('Super Hard', tags.count('Super Hard')),
     ]):
         column.metric(*metric, border=True)
     with st.container(border=True):
@@ -344,9 +266,9 @@ def show_level_analysis():
 
 
 def edit_model():
-    st.subheader('Experimental difficulty model');st.write('Score = 100 × tổng(feature × weight) / tổng weight có dữ liệu. Feature chuẩn hóa 0–1; thiếu dữ liệu sẽ bỏ trọng số tương ứng. Không dùng để khẳng định win rate người thật.')
-    names=['Bot failure (1 − average win)','Extra optimal moves: clamp((min moves / exits − 1)/2)','Density','Time usage (average moves × tact / limit)','Mechanic count / blocks (clamped)'];new=[st.slider(k,0,100,int(w)) for k,w in zip(names,weights)];
-    if st.button('Save weights'):saveconfig('weights',new);st.rerun()
+    st.subheader('Experimental difficulty model');st.write('Score = 100 × tổng(feature × weight) / tổng weight. Feature chuẩn hóa 0–1. Số nước lấy từ lời giải ngắn nhất đã biết (solver hoặc replay). Level tutorial không tính điểm cơ chế. Không dùng để khẳng định win rate người thật.')
+    names=['Bot failure: 1 − win (beginner, average ×2, skilled)','Route length: clamp((moves / exits − 1) / 2.5)','Time pressure: clamp(moves × tact / time limit)','Mechanic families in play / 3 (0 at tutorial levels)'];new=[st.slider(k,0,100,int(w)) for k,w in zip(names,weights)];
+    if st.button('Save weights'):saveconfig('weights_v2',new);st.rerun()
     st.caption('Đây là điểm tham khảo, chưa hiệu chỉnh bằng playtest người thật. Các lượt mô phỏng dùng cách chọn nước khác nhau có thể cho tỷ lệ thắng và điểm khác nhau trên cùng một level.')
 
 def edit_designer_difficulty():
