@@ -10,7 +10,7 @@ from collections import Counter
 from functools import lru_cache
 
 DIRS = {"Down": (0, -1), "Up": (0, 1), "Left": (-1, 0), "Right": (1, 0)}
-RESULT_VERSION = "unity-v2"
+RESULT_VERSION = "unity-v3"
 REFERENCE_REPLAYS = Path(__file__).with_name("verified_replays.json")
 
 
@@ -297,19 +297,20 @@ def macro_actions(L, st):
         yield (action, *forced), ns
 
 
-def blockers(L, st):
-    """Blocks that stand on a cell some other movable block needs to reach a usable door."""
-    alive = [b[0] for b in st[0]]
-    occupied = [L.stands[i][b[1]] if b[0] else 0 for i, b in enumerate(st[0])]
-    needed = 0
-    for i, (a, pos, col, lay, ice, lock) in enumerate(st[0]):
-        if not a:
+def closed_route(L, path):
+    """Closed states visited by a solution path (free exits applied at once)."""
+    _, st = forced_exits(L, canonical(L.init))
+    states = [st]
+    for i, d, p in path:
+        if not st[0][i][0]:
             continue
-        for p, routes in L.routes[i].items():
-            for d, mask in routes:
-                if L.can_pass(i, d, st):
-                    needed |= mask | L.stands[i][p]
-    return {j for j in range(len(st[0])) if alive[j] and occupied[j] & needed}
+        action = (i, d, tuple(p))
+        ns = next((n for a, n in actions(L, st) if a == action), None)
+        if ns is None:
+            return None
+        _, st = forced_exits(L, ns)
+        states.append(st)
+    return states if L.done(st) else None
 
 
 def solve(L, cap=60000, seconds=15):
@@ -326,12 +327,12 @@ def solve(L, cap=60000, seconds=15):
         return len(start_forced), "exact", start_forced
     budget = [cap]
 
-    exact_cap = max(1, int(cap * .45))
+    exact_cap = max(1, int(cap * .3))
     result = astar(L, start, start_forced, exact_cap,
-                   min(deadline, time.monotonic() + seconds * .45), budget)
+                   min(deadline, time.monotonic() + seconds * .3), budget)
     if result[1] in {"exact", "exhausted"}:
         return result
-    for width in (30, 120, 400):
+    for width in (20, 60, 200):
         if time.monotonic() >= deadline or budget[0] <= 0:
             break
         share = min(budget[0], max(1, cap // 6))
@@ -371,11 +372,7 @@ def astar(L, start, prefix, cap, deadline, budget, weight=0):
         if time.monotonic() >= deadline:
             return None, "timeout", []
         expanded += 1
-        if weight:
-            hot = blockers(L, st)
         for macro, ns in macro_actions(L, st):
-            if weight and macro[0][1] is None and macro[0][0] not in hot and len(macro) == 1:
-                continue  # sliding a block that is in nobody's way
             cost = g + len(macro)
             known = best.get(ns)
             if known is None:
@@ -401,12 +398,9 @@ def macro_beam(L, start, prefix, cap, deadline, width, budget):
     while frontier:
         candidates = []
         for st, path in frontier:
-            hot = blockers(L, st)
             for macro, ns in macro_actions(L, st):
                 if time.monotonic() >= deadline:
                     return None, "timeout", []
-                if macro[0][1] is None and macro[0][0] not in hot and len(macro) == 1:
-                    continue
                 if ns in visited:
                     continue
                 next_path = path + macro
@@ -459,68 +453,62 @@ def adapt_replay(L, path, width=50):
     return next((list(prefix) for _, state, prefix in beam if L.done(state)), None)
 
 
-def preview_moves(L, state, rng, visited, depth, sample_size, beam_width, exit_count):
-    # Look at legal moves from the current board without using the solver's route.
-    beam = [(state, (), 0.0)]
-    best = None
-    best_rank = float("-inf")
-    remaining = remaining_exits(state)
-    for lookahead in range(1, depth + 1):
-        candidates = {}
-        for board, route, penalty in beam:
-            slides = []
-            exits = []
-            for action, next_board in actions(L, board):
-                (slides if action[1] is None else exits).append(next_board)
-            explored_slides = rng.sample(slides, min(sample_size, len(slides)))
-            explored_exits = rng.sample(exits, min(sample_size, len(exits)))
-            for next_board in explored_exits + explored_slides:
-                if next_board == state:
-                    continue
-                next_route = (*route, next_board)
-                next_remaining = remaining_exits(next_board)
-                revisit_penalty = penalty + 3.0 * visited[next_board]
-                rank = (10 * (remaining - next_remaining) + 1.5 * min(3, exit_count(next_board))
-                        - 0.9 * lookahead - revisit_penalty + rng.random() * 1.4)
-                if next_remaining == 0:
-                    return next_route
-                if rank > best_rank:
-                    best_rank = rank
-                    best = next_route
-                if next_board not in candidates or rank > candidates[next_board][2]:
-                    candidates[next_board] = next_route, revisit_penalty, rank
-        if not candidates:
-            break
-        ranked = sorted(candidates.items(), key=lambda item: item[1][2], reverse=True)
-        beam = [(board, route, penalty) for board, (route, penalty, _) in ranked[:beam_width]]
-    return best
+PROFILES = {
+    # depth: moves looked ahead; sample: options weighed per look;
+    # hint: chance to spot the intended next move while still on the known route;
+    # noise: how much the player misjudges a board. Calibrate with playtest data.
+    "beginner": dict(depth=1, sample=4, hint=0.30, noise=2.5),
+    "average": dict(depth=2, sample=6, hint=0.55, noise=1.5),
+    "skilled": dict(depth=2, sample=10, hint=0.80, noise=0.8),
+}
 
 
-def bot_run(L, max_moves, rng, profile, exit_count=None):
-    if exit_count is None:
-        exit_count = lambda board: len({i for i, _, _ in L.all_exits(board)})
-    state = canonical(L.init)
-    choices = []
+def route_hints(L, path):
+    """Closed board -> next closed board along the best known solution."""
+    states = closed_route(L, path) or [] if path else []
+    return dict(zip(states, states[1:]))
+
+
+def board_value(L, st):
+    return -10 * remaining_exits(st) - 0.6 * guide(L, st)
+
+
+def bot_run(L, max_moves, rng, profile, hints=None):
+    """One simulated player. Free exits are taken at once (players always do),
+    every exit and slide costs one move, and the run fails when the time limit
+    (max_moves) runs out."""
+    cfg = PROFILES[profile]
+    forced, state = forced_exits(L, canonical(L.init))
+    moves = len(forced)
     visited = Counter()
-    moves = 0
-    depth, sample_size, beam_width = {
-        "beginner": (1, 5, 1),
-        "average": (2, 9, 2),
-        "skilled": (3, 12, 2),
-    }[profile]
+    choices = []
     while moves < max_moves and not L.done(state):
-        plan = preview_moves(L, state, rng, visited, min(depth, max_moves - moves),
-                             sample_size, beam_width, exit_count)
-        if not plan:
-            choices.append(exit_count(state))
-            return False, moves, choices, bool(next(actions(L, state), None))
-        # Carry out a short plan instead of changing direction after every drag.
-        for next_state in plan:
-            choices.append(exit_count(state))
-            visited[state] += 1
-            state = next_state
-            moves += 1
-    return L.done(state), moves, choices, False
+        options = list(macro_actions(L, state))
+        if not options:
+            return False, moves, choices, True
+        choices.append(len(options))
+        visited[state] += 1
+        pick = None
+        if hints and state in hints and rng.random() < cfg["hint"]:
+            pick = next((o for o in options if o[1] == hints[state]), None)
+        if pick is None:
+            best_rank = float("-inf")
+            for macro, board in rng.sample(options, min(cfg["sample"], len(options))):
+                if L.done(board):
+                    pick = macro, board
+                    break
+                rank = board_value(L, board)
+                if cfg["depth"] > 1:
+                    kids = list(macro_actions(L, board))
+                    if kids:
+                        rank = max(board_value(L, k) for _, k in
+                                   rng.sample(kids, min(cfg["sample"], len(kids))))
+                rank += -4 * visited[board] - 0.5 * len(macro) + rng.gauss(0, cfg["noise"])
+                if rank > best_rank:
+                    best_rank, pick = rank, (macro, board)
+        macro, state = pick
+        moves += len(macro)
+    return L.done(state) and moves <= max_moves, moves, choices, False
 
 
 def analyse(path,runs=300,tact=2.5,seed=1,cap=60000,seconds=15,deep=False,prior_paths=()):
@@ -543,8 +531,12 @@ def analyse(path,runs=300,tact=2.5,seed=1,cap=60000,seconds=15,deep=False,prior_
             path_moves = adapt_replay(L, prior)
             if path_moves is not None:
                 break
-    solution_moves, how, path_moves = ((len(path_moves), "replayed", path_moves)
-                                      if path_moves is not None else solve(L, cap, seconds))
+    replayed = path_moves
+    solution_moves, how, path_moves = solve(L, cap, seconds)
+    if replayed is not None:
+        replay(L, replayed)
+        if how != "exact" and (solution_moves is None or len(replayed) < solution_moves):
+            solution_moves, how, path_moves = len(replayed), "replayed", replayed
     if solution_moves is not None:
         replay(L, path_moves)
     mm=solution_moves if how=="exact" else None; limit=max(0,int(L.time_limit/tact)); B=L.blocks; D=L.doors
@@ -554,12 +546,10 @@ def analyse(path,runs=300,tact=2.5,seed=1,cap=60000,seconds=15,deep=False,prior_
     r["arrow"]=r["arrow_h"]+r["arrow_v"]; r["ice"]=r["ice_block"]+r["ice_door"]
     for c in sorted(colors.keys()|inner.keys()|doors.keys()|set(["Red","Yellow","LightBlue","Purple","LightGreen","Orange","Blue","Green","Pink","Brown","White","Black"])):
         r["block_"+c]=colors[c]; r["layer_"+c]=inner[c]; r["door_"+c]=doors[c]
-    @lru_cache(maxsize=4096)
-    def exit_count(board):
-        return len({i for i, _, _ in L.all_exits(board)})
+    hints = route_hints(L, path_moves)
 
     r["result_version"] = RESULT_VERSION
-    r["bot_policy"] = "lookahead_v2"
+    r["bot_policy"] = "macro_v3"
     r["search_mode"] = "deep" if deep else "quick"
     any_win=False
     for profile in ("beginner","average","skilled"):
@@ -567,7 +557,7 @@ def analyse(path,runs=300,tact=2.5,seed=1,cap=60000,seconds=15,deep=False,prior_
         for _ in range(runs):
             if solution_moves is None:
                 break
-            w,m,ch,d=bot_run(L,limit,rng,profile,exit_count); choices.extend(ch); dead+=d
+            w,m,ch,d=bot_run(L,limit,rng,profile,hints); choices.extend(ch); dead+=d
             if w: wins.append(m)
         valid = runs - dead if solution_moves is not None else 0
         r[profile+"_valid_runs"] = valid
