@@ -111,17 +111,30 @@ def heading(title, detail):
 
 def difficulty_chart(height):
     curve = pd.DataFrame({'Level': range(1, 51), 'Designer target': target})
+    json_labels = {'Easy': 'Easy', 'Hard': 'Hard', 'SuperHard': 'Super Hard'}
+    json_tiers = {'Easy': 0, 'Hard': 50, 'Super Hard': 100}
+    curve['JSON label'] = curve.Level.map({
+        n: json_labels.get(json.loads(source).get('difficulty'))
+        for n, source in stored_sources().items()
+    })
+    curve['JSON difficulty'] = curve['JSON label'].map(json_tiers)
     if not latest.empty:
         results = latest.set_index('levelNumber')
         curve['Bot estimate'] = curve.Level.map(results['Predicted'])
         curve['Bot failure %'] = 100 * (1 - curve.Level.map(results['average_win']))
 
-    chart_data = curve.melt(id_vars='Level', var_name='Series', value_name='Score')
+    chart_data = curve.melt(id_vars=['Level', 'JSON label'], var_name='Series', value_name='Score')
+    chart_data['Value'] = [
+        label if series == 'JSON difficulty' else f'{score:.1f}'
+        for label, series, score in zip(chart_data['JSON label'], chart_data.Series, chart_data.Score)
+    ]
+    series = ['JSON difficulty', 'Designer target', 'Bot estimate', 'Bot failure %']
+    selected = alt.selection_point(name='highlight_series', fields=['Series'],
+                                   bind='legend', on='click', clear='dblclick', toggle=False)
     nearest = alt.selection_point(fields=['Level'], nearest=True, on='pointerover',
                                   clear='pointerout', empty=False)
     color = alt.Color('Series:N', title=None, scale=alt.Scale(
-        domain=['Designer target', 'Bot estimate', 'Bot failure %'],
-        range=['#7649c5', '#16817a', '#b16628'],
+        domain=series, range=['#2359b8', '#7649c5', '#16817a', '#b16628'],
     ), legend=alt.Legend(orient='top', symbolStrokeWidth=3))
     base = alt.Chart(chart_data).encode(
         x=alt.X('Level:Q', scale=alt.Scale(domain=[1, 50]),
@@ -129,17 +142,25 @@ def difficulty_chart(height):
         y=alt.Y('Score:Q', scale=alt.Scale(domain=[0, 100]), title='Score / %'),
         color=color,
     ).transform_filter('isValid(datum.Score)')
-    lines = base.mark_line(strokeWidth=2.6).encode(
+    lines = base.mark_line().encode(
+        opacity=alt.condition(selected, alt.value(1), alt.value(.18)),
+        strokeWidth=alt.condition(selected, alt.value(4), alt.value(2), empty=False),
         strokeDash=alt.StrokeDash('Series:N', legend=None, scale=alt.Scale(
-            domain=['Designer target', 'Bot estimate', 'Bot failure %'],
-            range=[[1, 0], [5, 3], [2, 3]],
+            domain=series, range=[[9, 3, 2, 3], [1, 0], [5, 3], [2, 3]],
         )),
-    )
+    ).add_params(selected)
     points = base.mark_circle(size=64).encode(
-        opacity=alt.condition(nearest, alt.value(1), alt.value(0)),
-        tooltip=[alt.Tooltip('Level:Q', format='d'), 'Series:N', alt.Tooltip('Score:Q', format='.1f')],
+        opacity=alt.condition(nearest & selected, alt.value(1), alt.value(0)),
+        tooltip=[alt.Tooltip('Level:Q', format='d'), 'Series:N', 'Value:N', 'JSON label:N'],
     ).add_params(nearest)
-    st.altair_chart((lines + points).properties(height=height), width='stretch')
+    tiers = alt.Chart(pd.DataFrame({'Score': [0, 50, 100]})).mark_point(opacity=0).encode(
+        y=alt.Y('Score:Q', title='Độ khó trong JSON', scale=alt.Scale(domain=[0, 100]),
+                axis=alt.Axis(orient='right', values=[0, 50, 100], grid=False,
+                              labelExpr="datum.value === 0 ? 'Easy' : datum.value === 50 ? 'Hard' : 'Super Hard'")),
+    )
+    chart = alt.layer(alt.layer(lines, points), tiers).resolve_scale(y='independent')
+    st.altair_chart(chart.properties(height=height), width='stretch')
+    st.caption('Bấm vào đường hoặc tên trong chú giải để làm nổi bật. Bấm đúp để hiện rõ tất cả.')
 
 
 def show_overview():
@@ -148,7 +169,8 @@ def show_overview():
         ('Levels tested', f'{len(latest)}/50'),
         ('Solvable', int(latest.solvable.eq('SOLVABLE').sum()) if len(latest) else 0),
         ('Test versions', len(h)),
-        ('Super Hard', tags.count('Super Hard')),
+        ('Super Hard (JSON)', sum(json.loads(source).get('difficulty') == 'SuperHard'
+                                 for source in stored_sources().values())),
     ]):
         column.metric(*metric, border=True)
     with st.container(border=True):
