@@ -2,7 +2,7 @@ import streamlit as st
 import altair as alt
 import pandas as pd
 import json, sqlite3, tempfile, io, pathlib, os
-from sim import analyse
+from sim import RESULT_VERSION, analyse
 st.set_page_config(page_title='Meowgical Level Lab',page_icon='🐾',layout='wide')
 ROOT=pathlib.Path(__file__).parent
 DB=pathlib.Path(os.environ.get('LAB_DB_PATH', ROOT/'lab.sqlite3'))
@@ -22,7 +22,39 @@ def save(r,source=None):
  return True
 def history():
  with sqlite3.connect(DB) as c: rows=c.execute('SELECT id,level,stamp,result FROM tests ORDER BY id').fetchall()
- return pd.DataFrame([dict(json.loads(r),test_id=i,levelNumber=n,tested_at=t) for i,n,t,r in rows])
+ items = []
+ for i, n, t, raw in rows:
+    result = json.loads(raw)
+    result.setdefault('result_version', 'legacy')
+    if result['result_version'] != RESULT_VERSION and result.get('solvable') != 'SOLVABLE':
+        for profile in ('beginner', 'average', 'skilled'):
+            result[profile + '_win'] = None
+        result['mc_win'] = None
+    items.append(dict(result, test_id=i, levelNumber=n, tested_at=t))
+ return pd.DataFrame(items)
+
+
+def stored_sources():
+    with sqlite3.connect(DB) as connection:
+        return dict(connection.execute(
+            'SELECT level, source FROM tests WHERE source IS NOT NULL ORDER BY id'
+        ).fetchall())
+
+
+def stored_paths(level, source):
+    with sqlite3.connect(DB) as connection:
+        rows = connection.execute(
+            'SELECT DISTINCT result FROM tests WHERE level=? AND source=? ORDER BY id DESC',
+            (level, source),
+        ).fetchall()
+    paths = []
+    for (raw,) in rows:
+        path = json.loads(raw).get('solution_path')
+        if path:
+            moves = json.loads(path) if isinstance(path, str) else path
+            if moves not in paths:
+                paths.append(moves)
+    return paths
 def parse_csv(data):
  df=pd.read_csv(io.BytesIO(data),dtype=str,keep_default_na=False,encoding='utf-8-sig'); out=[]
  for r in df.to_dict('records'):
@@ -43,6 +75,7 @@ def features(r):
  win=v('average_win'); moves=v('min_moves'); exits=v('required_exits'); den=v('density'); b=v('blocks'); tm=v('timeLimit'); tact=v('tact'); avg=v('average_moves')
  return [None if win is None else 1-win,None if moves is None or not exits else min(1,max(0,(moves/exits-1)/2)),None if den is None else min(1,den),None if not tm or tact is None or avg is None else min(1,avg*tact/tm),None if not b else min(1,sum(v(k) or 0 for k in ['arrow','layer','ice','magic','lock'])/b)]
 def score(r):
+ if r.get('solvable') != 'SOLVABLE' or pd.isna(r.get('average_win')): return None
  f=features(r); pairs=[(a,w) for a,w in zip(f,weights) if a is not None and w>0]; return round(100*sum(a*w for a,w in pairs)/sum(w for a,w in pairs),2) if pairs else None
 
 st.html("""<style>
@@ -161,22 +194,28 @@ def level_rows():
 
 
 def show_bot():
-    heading('Bot Simulator', 'Tải level JSON, chạy bot và lưu kết quả vào lịch sử.')
+    heading('Bot Simulator', 'Chạy lại JSON đã lưu hoặc bổ sung level mới.')
+    stored = stored_sources()
     with st.container(border=True):
+        selected = st.multiselect('Level đã lưu', sorted(stored), format_func=lambda n: f'Level {n:02d}')
+        include_all = st.checkbox(f'Chạy lại toàn bộ {len(stored)} level đã lưu', disabled=not stored)
         files = st.file_uploader('Tệp level JSON', type=['json'], accept_multiple_files=True)
+        deep = st.radio('Chế độ solver', ('Quick Test', 'Deep Solve'), horizontal=True) == 'Deep Solve'
         a, b, c, d = st.columns(4)
         runs = a.number_input('Runs / profile', 1, 1000, 30)
         tact = b.number_input('Seconds / move', .1, 30., 2.5)
-        cap = c.number_input('Solver cap', 100, 1000000, 60000)
-        secs = d.number_input('Solver seconds', 1, 300, 15)
-    st.caption('Bot xét mọi cửa cùng màu. Khi mô phỏng lượt chơi, bot nhìn trước 1–3 nước tùy nhóm và hạn chế quay lại bàn cũ.')
+        cap = c.number_input('Solver cap', 100, 1000000, 120000)
+        secs = d.number_input('Solver seconds', 1, 300, 25)
+    st.caption('Tỷ lệ thắng chỉ xuất hiện khi solver có lời giải qua kiểm tra replay và nhóm có lượt mô phỏng hợp lệ.')
 
-    if st.button('Run bot', type='primary', disabled=not files):
+    sources = [(f'Level {n:02d}', stored[n]) for n in (sorted(stored) if include_all else selected)]
+    sources += [(file.name, file.getvalue()) for file in files]
+    if st.button('Run bot', type='primary', disabled=not sources):
         bar = st.progress(0, text='Đang chạy bot')
         results = []
-        for index, file in enumerate(files, start=1):
+        for index, (name, source) in enumerate(sources, start=1):
             try:
-                src = file.getvalue().decode('utf-8-sig')
+                src = source.decode('utf-8-sig') if isinstance(source, bytes) else source
                 level = int(json.loads(src)['levelNumber'])
                 if not 1 <= level <= 50:
                     raise ValueError('Level number phải từ 1 đến 50')
@@ -184,21 +223,22 @@ def show_bot():
                     level_file = pathlib.Path(tmp) / 'level.json'
                     level_file.write_text(src, encoding='utf-8')
                     result = analyse(str(level_file), int(runs), float(tact),
-                                     cap=int(cap), seconds=float(secs))
+                                     cap=int(cap), seconds=float(secs), deep=deep,
+                                     prior_paths=stored_paths(level, src))
                 save(result, src)
                 results.append(result)
                 route = result['solution_moves']
                 if route is not None:
                     st.success(f'Level {level} · Đã tìm thấy lời giải trong {route} nước.')
-                elif result['solvable'] == 'SOLVABLE':
-                    st.success(f'Level {level} · Bot thắng ít nhất một lượt mô phỏng.')
                 elif result['solvable'] == 'UNSOLVABLE':
                     st.info(f'Level {level} · Đã xét hết mà chưa tìm được lời giải.')
+                elif result['solver'] == 'timeout':
+                    st.info(f'Level {level} · Hết thời gian tìm kiếm.')
                 else:
-                    st.info(f'Level {level} · Chưa xác định được lời giải trong giới hạn tìm kiếm.')
+                    st.info(f'Level {level} · Đã chạm giới hạn số trạng thái.')
             except Exception as error:
-                st.error(f'{file.name}: {error}')
-            bar.progress(index / len(files), text=f'Đã xử lý {index}/{len(files)} tệp')
+                st.error(f'{name} · {error}')
+            bar.progress(index / len(sources), text=f'Đã xử lý {index}/{len(sources)} tệp')
         if results:
             st.dataframe(pd.DataFrame(results), hide_index=True, column_config={
                 'solution_moves': 'Số nước của lời giải tìm được',
@@ -210,7 +250,7 @@ def show_bot():
 def show_level_analysis():
     if latest.empty:st.info('Chưa có kết quả. Import CSV hoặc chạy bot.')
     else:
-     n=st.selectbox('Level',latest.levelNumber.tolist()); versions=h[h.levelNumber==n].copy();versions['Predicted']=versions.apply(score,axis=1);r=versions.iloc[-1];a,b,c,d=st.columns(4);a.metric('Average win',f'{r.average_win:.1%}');b.metric('Min moves',str(r.min_moves));c.metric('Density',f'{r.density:.1%}');d.metric('Predicted',str(r.Predicted));st.line_chart(versions.set_index('test_id')[['beginner_win','average_win','skilled_win']]*100);st.dataframe(versions[['test_id','tested_at','blocks','min_moves','average_moves','average_win','timeLimit','Predicted','solvable']],hide_index=True);st.json(r.dropna().to_dict());st.info('Nếu quá khó: kiểm tra đường thoát đầu tiên, bottleneck, arrow và chuỗi phụ thuộc. Nếu quá dễ: tăng phụ thuộc thay vì chỉ thêm block. Chỉ đổi một yếu tố mỗi lần.')
+     n=st.selectbox('Level',latest.levelNumber.tolist()); versions=h[h.levelNumber==n].copy();versions['Predicted']=versions.apply(score,axis=1);r=versions.iloc[-1];a,b,c,d=st.columns(4);a.metric('Average win',f'{r.average_win:.1%}' if pd.notna(r.average_win) else '—');b.metric('Min moves',str(r.min_moves));c.metric('Density',f'{r.density:.1%}');d.metric('Predicted',str(r.Predicted));st.line_chart(versions.set_index('test_id')[['beginner_win','average_win','skilled_win']]*100);st.dataframe(versions[['test_id','tested_at','blocks','min_moves','average_moves','average_win','timeLimit','Predicted','solvable','result_version']],hide_index=True);st.json(r.dropna().to_dict());st.info('Nếu quá khó: kiểm tra đường thoát đầu tiên, bottleneck, arrow và chuỗi phụ thuộc. Nếu quá dễ: tăng phụ thuộc thay vì chỉ thêm block. Chỉ đổi một yếu tố mỗi lần.')
 
 
 def edit_model():
