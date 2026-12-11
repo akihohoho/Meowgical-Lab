@@ -262,81 +262,165 @@ def guide(L, st):
     return sum(cost / (1 << i) for i, cost in enumerate(nearest[:4]))
 
 
+def forced_exits(L, st):
+    """Apply every exit of a block without a layer left, as long as one is available.
+
+    Such an exit never hurts under the game rules: the block leaves the board,
+    ice and lock counters only go down, and no other block moves. Doing it at
+    once therefore keeps every solution (and the shortest one) reachable, so
+    the solver does not need to branch on it.
+    """
+    macro = []
+    progress = True
+    while progress:
+        progress = False
+        for i in range(len(L.blocks)):
+            alive, pos, col, lay, ice, lock = st[0][i]
+            if not alive or lay or not L.movable(i, st):
+                continue
+            options = L.exit_options(i, st)
+            if options:
+                d, p = options[0]
+                macro.append((i, d, p))
+                st = canonical(L.do_exit(i, d, p, st))
+                progress = True
+    return macro, st
+
+
+def macro_actions(L, st):
+    """Successors of a closed state: one free choice, then all forced exits."""
+    for action, ns in actions(L, st):
+        i, d, _ = action
+        if d is not None and not st[0][i][3]:
+            continue  # free exits are already applied by forced_exits
+        forced, ns = forced_exits(L, ns)
+        yield (action, *forced), ns
+
+
+def blockers(L, st):
+    """Blocks that stand on a cell some other movable block needs to reach a usable door."""
+    alive = [b[0] for b in st[0]]
+    occupied = [L.stands[i][b[1]] if b[0] else 0 for i, b in enumerate(st[0])]
+    needed = 0
+    for i, (a, pos, col, lay, ice, lock) in enumerate(st[0]):
+        if not a:
+            continue
+        for p, routes in L.routes[i].items():
+            for d, mask in routes:
+                if L.can_pass(i, d, st):
+                    needed |= mask | L.stands[i][p]
+    return {j for j in range(len(st[0])) if alive[j] and occupied[j] & needed}
+
+
 def solve(L, cap=60000, seconds=15):
+    """Find a solution. Returns (moves, status, path).
+
+    status: "exact"     shortest solution proven (A* with an admissible bound)
+            "exhausted" every reachable board was tried: no solution exists
+            "found"     a solution was found, but it may not be the shortest
+            "search_limit" / "timeout": budget ran out, result unknown
+    """
     deadline = time.monotonic() + seconds
-    quick_cap = min(1200, cap // 8)
-    if quick_cap:
-        result = search(L, quick_cap, min(deadline, time.monotonic() + seconds / 8), guided=False)
-        if result[1] in {"exact", "exhausted"}:
-            return result
-    beam_cap = cap // 2
-    beam_deadline = min(deadline, time.monotonic() + seconds / 2)
-    beam = beam_search(L, beam_cap, beam_deadline)
-    if beam[1] == "found":
-        return beam
-    return search(L, cap - quick_cap - beam_cap, deadline, guided=True)
+    start_forced, start = forced_exits(L, canonical(L.init))
+    if L.done(start):
+        return len(start_forced), "exact", start_forced
+    budget = [cap]
+
+    exact_cap = max(1, int(cap * .45))
+    result = astar(L, start, start_forced, exact_cap,
+                   min(deadline, time.monotonic() + seconds * .45), budget)
+    if result[1] in {"exact", "exhausted"}:
+        return result
+    for width in (30, 120, 400):
+        if time.monotonic() >= deadline or budget[0] <= 0:
+            break
+        share = min(budget[0], max(1, cap // 6))
+        beam = macro_beam(L, start, start_forced, share,
+                          min(deadline, time.monotonic() + seconds * .15), width, budget)
+        if beam[1] == "found":
+            return beam
+    if budget[0] > 0 and time.monotonic() < deadline:
+        guided = astar(L, start, start_forced, budget[0], deadline, budget, weight=6)
+        if guided[1] == "exact":
+            return guided[0], "found", guided[2]
+        if guided[1] == "found":
+            return guided
+    return None, ("timeout" if time.monotonic() >= deadline else "search_limit"), []
 
 
-def beam_search(L, cap, deadline, width=20, seed=None, noise=4, exit_weight=22):
-    start = canonical(L.init)
-    frontier = [(start, ())]
-    visited = {start}
-    rng = random.Random(seed) if seed is not None else None
-    while frontier:
-        candidates = []
-        serial = itertools.count()
-        for st, path in frontier:
-            for action, next_state in actions(L, st):
-                if time.monotonic() >= deadline:
-                    return None, "timeout", []
-                if next_state in visited:
-                    continue
-                next_path = (*path, action)
-                if L.done(next_state):
-                    return len(next_path), "found", list(next_path)
-                if len(visited) >= cap:
-                    return None, "search_limit", []
-                visited.add(next_state)
-                rank = exit_weight * remaining_exits(next_state) + guide(L, next_state)
-                if rng is not None:
-                    rank += rng.uniform(0, noise)
-                candidates.append((rank, next(serial), next_state, next_path))
-        frontier = [(st, path) for _, _, st, path in heapq.nsmallest(width, candidates)]
-    return None, "search_limit", []
-
-
-def search(L, cap, deadline, guided):
-    start = canonical(L.init)
+def astar(L, start, prefix, cap, deadline, budget, weight=0):
+    """A* over closed states. weight=0: exact (cost + remaining exits).
+    weight>0: greedy-leaning search that may return a longer solution."""
     serial = itertools.count()
-    heap = [(remaining_exits(start), 0, next(serial), start)]
+    h0 = remaining_exits(start)
+    heap = [(h0, 0, next(serial), start)]
     best = {start: 0}
     parent = {}
+    expanded = 0
     while heap:
-        _, neg, _, st = heapq.heappop(heap)
-        g = -neg
+        _, g, _, st = heapq.heappop(heap)
         if best[st] != g:
             continue
         if L.done(st):
             path = []
             while st in parent:
-                st, act = parent[st]
-                path.append(act)
-            return len(path), "found" if guided else "exact", path[::-1]
+                st, macro = parent[st]
+                path[:0] = macro
+            path = list(prefix) + path
+            return len(path), ("exact" if weight == 0 else "found"), path
         if time.monotonic() >= deadline:
             return None, "timeout", []
-        for act, ns in actions(L, st):
-            if time.monotonic() >= deadline:
-                return None, "timeout", []
+        expanded += 1
+        if weight:
+            hot = blockers(L, st)
+        for macro, ns in macro_actions(L, st):
+            if weight and macro[0][1] is None and macro[0][0] not in hot and len(macro) == 1:
+                continue  # sliding a block that is in nobody's way
+            cost = g + len(macro)
             known = best.get(ns)
-            if known is None and len(best) >= cap:
-                return None, "search_limit", []
-            if known is None or g + 1 < known:
-                best[ns] = g + 1
-                parent[ns] = st, act
-                exits = remaining_exits(ns)
-                rank = .16 * (g + 1) + 22 * exits + guide(L, ns) if guided else g + 1 + exits
-                heapq.heappush(heap, (rank, -g - 1, next(serial), ns))
+            if known is None:
+                if len(best) >= cap or budget[0] <= 0:
+                    return None, "search_limit", []
+                budget[0] -= 1
+            elif cost >= known:
+                continue
+            best[ns] = cost
+            parent[ns] = st, macro
+            h = remaining_exits(ns)
+            rank = cost + h if not weight else cost + weight * h + guide(L, ns)
+            heapq.heappush(heap, (rank, cost, next(serial), ns))
+    if weight:
+        return None, "search_limit", []
     return None, "exhausted", []
+
+
+def macro_beam(L, start, prefix, cap, deadline, width, budget):
+    frontier = [(start, ())]
+    visited = {start}
+    serial = itertools.count()
+    while frontier:
+        candidates = []
+        for st, path in frontier:
+            hot = blockers(L, st)
+            for macro, ns in macro_actions(L, st):
+                if time.monotonic() >= deadline:
+                    return None, "timeout", []
+                if macro[0][1] is None and macro[0][0] not in hot and len(macro) == 1:
+                    continue
+                if ns in visited:
+                    continue
+                next_path = path + macro
+                if L.done(ns):
+                    full = list(prefix) + list(next_path)
+                    return len(full), "found", full
+                if len(visited) >= cap or budget[0] <= 0:
+                    return None, "search_limit", []
+                visited.add(ns)
+                budget[0] -= 1
+                rank = 22 * remaining_exits(ns) + guide(L, ns) + .16 * len(next_path)
+                candidates.append((rank, next(serial), ns, next_path))
+        frontier = [(st, path) for _, _, st, path in heapq.nsmallest(width, candidates)]
+    return None, "search_limit", []
 
 
 def replay(L, path):
