@@ -2,6 +2,7 @@ import streamlit as st
 import altair as alt
 import pandas as pd
 import json, sqlite3, tempfile, io, pathlib, os
+import difficulty as dm
 from sim import RESULT_VERSION, analyse
 st.set_page_config(page_title='Meowgical Level Lab',page_icon='🐾',layout='wide')
 ROOT=pathlib.Path(__file__).parent
@@ -10,6 +11,12 @@ with sqlite3.connect(DB) as c:
  c.execute('CREATE TABLE IF NOT EXISTS tests (id INTEGER PRIMARY KEY, level INTEGER, stamp TEXT DEFAULT CURRENT_TIMESTAMP, result TEXT, source TEXT)')
  c.execute('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT)')
  c.execute('CREATE TABLE IF NOT EXISTS assets (name TEXT PRIMARY KEY, data BLOB)')
+ # Append-only: a level or a parameter set is never edited in place, so every old version can be restored.
+ c.execute('CREATE TABLE IF NOT EXISTS level_sources (id INTEGER PRIMARY KEY, level INTEGER, stamp TEXT DEFAULT CURRENT_TIMESTAMP, source TEXT)')
+ c.execute('CREATE TABLE IF NOT EXISTS param_versions (id INTEGER PRIMARY KEY, kind TEXT, stamp TEXT DEFAULT CURRENT_TIMESTAMP, name TEXT, origin TEXT, params TEXT)')
+ for kind, name, params in (('formula', 'v0', dm.FORMULA_V0), ('curve', 'sawtooth v2', dm.CURVE_V2)):
+  if not c.execute('SELECT 1 FROM param_versions WHERE kind=?', (kind,)).fetchone():
+   c.execute('INSERT INTO param_versions(kind,name,origin,params) VALUES (?,?,?,?)', (kind, name, 'Giả định ban đầu', json.dumps(params)))
 def config(k,default):
  with sqlite3.connect(DB) as c: r=c.execute('SELECT value FROM config WHERE key=?',(k,)).fetchone()
  return json.loads(r[0]) if r else default
@@ -20,25 +27,82 @@ def save(r,source=None):
  if not 1<=n<=50: return False
  with sqlite3.connect(DB) as c: c.execute('INSERT INTO tests(level,result,source) VALUES (?,?,?)',(n,json.dumps(r,ensure_ascii=False),source))
  return True
+@st.cache_data(show_spinner=False)
+def source_fingerprint(source):
+    return dm.gameplay_fingerprint(json.loads(source))
+
+
+@st.cache_data(show_spinner=False)
+def source_facts(source):
+    return dm.level_facts(json.loads(source))
+
+
 def history():
- with sqlite3.connect(DB) as c: rows=c.execute('SELECT id,level,stamp,result FROM tests ORDER BY id').fetchall()
+ with sqlite3.connect(DB) as c: rows=c.execute('SELECT id,level,stamp,result,source FROM tests ORDER BY id').fetchall()
  items = []
- for i, n, t, raw in rows:
+ for i, n, t, raw, source in rows:
     result = json.loads(raw)
     result.setdefault('result_version', 'legacy')
     if result['result_version'] != RESULT_VERSION and result.get('solvable') != 'SOLVABLE':
         for profile in ('beginner', 'average', 'skilled'):
             result[profile + '_win'] = None
         result['mc_win'] = None
-    items.append(dict(result, test_id=i, levelNumber=n, tested_at=t))
+    items.append(dict(result, test_id=i, levelNumber=n, tested_at=t,
+                      level_version=source_fingerprint(source) if source else None))
  return pd.DataFrame(items)
 
 
 def stored_sources():
+    """Current JSON of each level: the last one uploaded, else the last one the bot ran."""
     with sqlite3.connect(DB) as connection:
-        return dict(connection.execute(
-            'SELECT level, source FROM tests WHERE source IS NOT NULL ORDER BY id'
-        ).fetchall())
+        tested = dict(connection.execute(
+            'SELECT level, source FROM tests WHERE source IS NOT NULL ORDER BY id').fetchall())
+        uploaded = dict(connection.execute('SELECT level, source FROM level_sources ORDER BY id').fetchall())
+    return tested | uploaded
+
+
+def read_level(contents):
+    """(level number, text) of an uploaded level JSON. Raises ValueError when it cannot be used."""
+    source = contents.decode('utf-8-sig') if isinstance(contents, bytes) else contents
+    data = json.loads(source)
+    if not isinstance(data, dict) or 'levelNumber' not in data:
+        raise ValueError('Không phải file level: thiếu levelNumber')
+    n = int(data['levelNumber'])
+    if not 1 <= n <= 50:
+        raise ValueError('Level number phải từ 1 đến 50')
+    if data.get('difficulty') not in (*dm.TAGS, None):
+        raise ValueError(f"Difficulty Tag không hợp lệ: {data.get('difficulty')!r}")
+    dm.level_facts(data)
+    return n, source
+
+
+def save_level(n, source):
+    """Add a level version. Returns False when it is already the current one."""
+    if stored_sources().get(n) == source:
+        return False
+    with sqlite3.connect(DB) as connection:
+        connection.execute('INSERT INTO level_sources(level,source) VALUES (?,?)', (n, source))
+    return True
+
+
+def param_versions(kind):
+    with sqlite3.connect(DB) as connection:
+        rows = connection.execute(
+            'SELECT id,name,origin,stamp,params FROM param_versions WHERE kind=? ORDER BY id', (kind,)).fetchall()
+    return [dict(id=i, name=n, origin=o, stamp=s, params=json.loads(p)) for i, n, o, s, p in rows]
+
+
+def active_version(kind):
+    versions = param_versions(kind)
+    chosen = config('active_' + kind, versions[0]['id'])
+    return next((v for v in versions if v['id'] == chosen), versions[0])
+
+
+def save_version(kind, name, origin, params):
+    with sqlite3.connect(DB) as connection:
+        new_id = connection.execute('INSERT INTO param_versions(kind,name,origin,params) VALUES (?,?,?,?)',
+                                    (kind, name, origin, json.dumps(params))).lastrowid
+    saveconfig('active_' + kind, new_id)
 
 
 def stored_paths(level, source):
@@ -64,11 +128,13 @@ def parse_csv(data):
    except ValueError:pass
   out.append(r)
  return out
-TARGET=[12,16,20,25,32,56,16,25,32,39,30,58,45,90,18,42,8,23,62,42,35,38,58,79,20,31,39,48,65,38,49,58,64,83,23,35,45,53,69,42,53,62,69,87,26,43,72,58,98,48]
-HARD=[12,19,29,39,47]; SH=[14,24,34,44,49]; TUTOR={7:'Arrow',15:'Layer',25:'Ice',35:'Magic',45:'Key/Lock'}
-weights=config('weights_v2',[35,30,20,15]); target=config('target',TARGET)
-tag_options=['Normal','Hard','Super Hard']
-tags=config('designer_tags',['Super Hard' if n in SH else 'Hard' if n in HARD else 'Normal' for n in range(1,51)])
+TUTOR={7:'Arrow',15:'Layer',25:'Ice',35:'Magic',45:'Key/Lock'}
+weights=config('weights_v2',[35,30,20,15])
+sources=stored_sources()
+facts={n:source_facts(s) for n,s in sources.items()}
+tags={n:f['tag'] for n,f in facts.items()}
+formula=active_version('formula'); curve_rules=active_version('curve')
+designed=dm.designed_curve(tags,curve_rules['params'])
 def features(r):
  """Four 0-1 features. Bot failure uses all three player profiles (average counts twice);
  route and time use the shortest known solution, so a replayed level still counts."""
@@ -121,37 +187,137 @@ def heading(title, detail):
     st.caption(detail)
 
 
-def difficulty_chart(height):
-    curve = pd.DataFrame({'Level': range(1, 51), 'Designer target': target})
-    if not latest.empty:
-        results = latest.set_index('levelNumber')
-        curve['Bot estimate'] = curve.Level.map(results['Predicted'])
-        curve['Bot failure %'] = 100 * (1 - curve.Level.map(results['average_win']))
+SOLVER_STATUS = {
+    'exhausted': 'Đã chứng minh không giải được',
+    'timeout': 'Hết giờ, chưa biết có giải được không',
+    'search_limit': 'Chạm giới hạn tìm, chưa biết',
+}
 
-    chart_data = curve.melt(id_vars='Level', var_name='Series', value_name='Score')
-    nearest = alt.selection_point(fields=['Level'], nearest=True, on='pointerover',
-                                  clear='pointerout', empty=False)
-    color = alt.Color('Series:N', title=None, scale=alt.Scale(
-        domain=['Designer target', 'Bot estimate', 'Bot failure %'],
-        range=['#7649c5', '#16817a', '#b16628'],
-    ), legend=alt.Legend(orient='top', symbolStrokeWidth=3))
-    base = alt.Chart(chart_data).encode(
-        x=alt.X('Level:Q', scale=alt.Scale(domain=[1, 50]),
-                axis=alt.Axis(tickMinStep=1, grid=False)),
-        y=alt.Y('Score:Q', scale=alt.Scale(domain=[0, 100]), title='Score / %'),
-        color=color,
-    ).transform_filter('isValid(datum.Score)')
-    lines = base.mark_line(strokeWidth=2.6).encode(
-        strokeDash=alt.StrokeDash('Series:N', legend=None, scale=alt.Scale(
-            domain=['Designer target', 'Bot estimate', 'Bot failure %'],
-            range=[[1, 0], [5, 3], [2, 3]],
-        )),
-    )
-    points = base.mark_circle(size=64).encode(
+
+def bot_state(n):
+    """(usable rows, status) of a level. Only runs of the current level and current bot rules count."""
+    if n not in sources:
+        return pd.DataFrame(), 'Chưa có JSON level'
+    rows = h[h.levelNumber == n] if len(h) else h
+    if rows.empty:
+        return rows, 'Chưa chạy bot'
+    same_level = rows[rows.level_version == source_fingerprint(sources[n])]
+    if same_level.empty:
+        known = rows.level_version.notna().any()
+        return same_level, 'Kết quả cũ: level đã đổi' if known else 'Kết quả cũ: không rõ phiên bản level'
+    usable = same_level[same_level.result_version == RESULT_VERSION]
+    if usable.empty:
+        return usable, 'Kết quả cũ: luật bot đã đổi'
+    lower, upper = bounds_of(usable, n)
+    if upper is None:
+        return usable, SOLVER_STATUS.get(usable.iloc[-1].solver, 'Chưa rõ')
+    return usable, 'Đã chứng minh số nước tối thiểu' if lower >= upper else 'Đã giải, chưa chứng minh tối thiểu'
+
+
+def bounds_of(rows, n):
+    clean = [{k: v for k, v in r.items() if k in ('moves_lower', 'min_moves', 'solution_moves') and pd.notna(v)}
+             for r in rows.to_dict('records')]
+    return dm.move_bounds(clean, facts[n]['exits'])
+
+
+@st.cache_data(show_spinner='Đang tính khoảng bất định')
+def cached_bands(level_facts, bounds, params):
+    return dm.rank_bands(level_facts, bounds, params)
+
+
+def comparison():
+    """One row per level: the three sources kept in separate columns."""
+    params, rows, bounds = formula['params'], {}, {}
+    for n in dm.LEVELS:
+        usable, status = bot_state(n)
+        row = rows[n] = {'Level': n, 'Tag': tags.get(n), 'Mechanic mới': TUTOR.get(n, ''), 'Designed': designed[n],
+                         'Trạng thái bot': status, 'Phiên bản level': source_fingerprint(sources[n]) if n in sources else None,
+                         'Bot v0': None, 'Bot cũ': None, 'Bot thua %': None}
+        if usable.empty:
+            continue
+        last = usable.iloc[-1]
+        row['Bot cũ'] = score(last)
+        row['Bot thua %'] = 100 * (1 - last.average_win) if pd.notna(last.average_win) else None
+        lower, upper = bounds_of(usable, n)
+        row['Số nước thấp nhất'], row['Số nước cao nhất'] = lower, upper
+        if upper is not None:
+            bounds[n] = lower, upper
+            parts = dm.breakdown(facts[n], (lower + upper) / 2, params)
+            row['Bot v0'] = round(parts['score'], 1)
+            row |= {dm.GROUPS[k]: round(parts[k], 3) for k in dm.GROUPS}
+    frame = pd.DataFrame(rows.values())
+    for column in ('Số nước thấp nhất', 'Số nước cao nhất', *dm.GROUPS.values()):
+        if column not in frame:
+            frame[column] = None
+    bands = cached_bands({n: facts[n] for n in bounds}, bounds, params)
+    # Rank every source over the same levels, otherwise a partly tested set is not comparable.
+    shared = {n for n in bounds}
+    for column in ('Designed', 'Bot v0', 'Bot cũ', 'Bot thua %'):
+        values = {n: v for n, v in zip(frame.Level, frame[column]) if n in shared and pd.notna(v)}
+        rank = dm.ranks(values)
+        if column == 'Designed':
+            # The design exists for every level: place untested ones among the tested ones.
+            rank = {n: rank.get(n, dm.rank_among(designed[n], values.values())) for n in dm.LEVELS} if values else dm.ranks(designed)
+        frame['Hạng ' + column] = frame.Level.map(rank)
+    frame['Hạng v0 thấp'] = frame.Level.map({n: b[0] for n, b in bands.items()})
+    frame['Hạng v0 cao'] = frame.Level.map({n: b[1] for n, b in bands.items()})
+    frame['Chênh hạng'] = frame['Hạng Bot v0'] - frame['Hạng Designed']
+    frame['Nhận xét'] = [dm.mismatch(r['Hạng Designed'], bands.get(r['Level'])) if r['Level'] in bands else ''
+                         for r in frame.to_dict('records')]
+    return frame
+
+
+SERIES = {'Designed': ('#7649c5', [1, 0]), 'Bot v0': ('#008f72', [10, 4]),
+          'Bot cũ': ('#b16628', [2, 3]), 'Bot thua %': ('#857c93', [2, 5])}
+
+
+def difficulty_chart(height, key):
+    left, right = st.columns([3, 1])
+    shown = left.pills('Đường hiển thị', list(SERIES), selection_mode='multi',
+                       default=['Designed', 'Bot v0'], key=key + ':series')
+    by_rank = right.segmented_control('Trục dọc', ['Hạng', 'Điểm'], default='Hạng', key=key + ':scale') != 'Điểm'
+    if not shown:
+        st.info('Chọn ít nhất một đường để xem biểu đồ.')
+        return
+    prefix = 'Hạng ' if by_rank else ''
+    wide = compare.assign(Tag=compare.Tag.fillna('Chưa có JSON'))
+    data = pd.concat([wide[['Level', 'Tag', 'Mechanic mới', 'Trạng thái bot']].assign(
+        Nguồn=s, Giá_trị=pd.to_numeric(wide[prefix + s])) for s in shown])
+    if data['Giá_trị'].isna().all():
+        st.info('Chưa có level nào đủ kết quả bot để xếp hạng. Chọn trục Điểm để xem đường Designed.')
+        return
+    x = alt.X('Level:Q', scale=alt.Scale(domain=[1, 50]), axis=alt.Axis(tickMinStep=1, grid=False))
+    y = alt.Y('Giá_trị:Q', scale=alt.Scale(domain=[0, 108], nice=False), axis=alt.Axis(values=[0, 25, 50, 75, 100]),
+              title='Hạng trong các level đã test' if by_rank else 'Điểm (thang riêng của từng nguồn)')
+    color = alt.Color('Nguồn:N', title=None, legend=alt.Legend(orient='top', symbolType='stroke', symbolStrokeWidth=3),
+                      scale=alt.Scale(domain=shown, range=[SERIES[s][0] for s in shown]))
+    nearest = alt.selection_point(fields=['Level'], nearest=True, on='pointerover', clear='pointerout', empty=False)
+    base = alt.Chart(data).encode(x=x, y=y, color=color)
+    layers = []
+    if by_rank and 'Bot v0' in shown:
+        layers.append(alt.Chart(wide).mark_area(color=SERIES['Bot v0'][0], opacity=.12).encode(
+            x=x, y=alt.Y('Hạng v0 thấp:Q'), y2='Hạng v0 cao:Q'))
+    intro = pd.DataFrame({'Level': list(TUTOR), 'Mechanic': list(TUTOR.values())})
+    layers.append(alt.Chart(intro).mark_rule(color='#b9aecb', strokeDash=[6, 4]).encode(x=x))
+    layers.append(alt.Chart(intro).mark_text(align='left', dx=4, color='#645a76', fontSize=11).encode(
+        x=x, y=alt.value(6), text='Mechanic:N'))
+    layers.append(base.mark_line(strokeWidth=2).encode(strokeDash=alt.StrokeDash(
+        'Nguồn:N', legend=None, scale=alt.Scale(domain=shown, range=[SERIES[s][1] for s in shown]))))
+    if 'Designed' in shown:
+        layers.append(alt.Chart(data[(data['Nguồn'] == 'Designed') & data.Tag.isin(['Hard', 'SuperHard'])]).mark_point(
+            filled=True, size=110, color=SERIES['Designed'][0], stroke='#ffffff', strokeWidth=1.5, opacity=1).encode(
+            x=x, y=y, shape=alt.Shape('Tag:N', title=None, legend=alt.Legend(orient='top'), scale=alt.Scale(
+                domain=['Hard', 'SuperHard'], range=['triangle-up', 'diamond']))))
+    layers.append(base.mark_circle(size=64).encode(
         opacity=alt.condition(nearest, alt.value(1), alt.value(0)),
-        tooltip=[alt.Tooltip('Level:Q', format='d'), 'Series:N', alt.Tooltip('Score:Q', format='.1f')],
-    ).add_params(nearest)
-    st.altair_chart((lines + points).properties(height=height), width='stretch')
+        tooltip=[alt.Tooltip('Level:Q', format='d'), 'Tag:N', 'Nguồn:N',
+                 alt.Tooltip('Giá_trị:Q', title='Giá trị', format='.1f'), 'Mechanic mới:N', 'Trạng thái bot:N'],
+    ).add_params(nearest))
+    st.altair_chart(alt.layer(*layers).resolve_scale(shape='independent').properties(height=height), width='stretch')
+
+
+CURVE_NOTE = ('Designed là điểm tạm dựng từ quy tắc và tag trong JSON. Bot v0 dùng trọng số giả định, chưa hiệu chỉnh bằng '
+              'playtest. Vùng nhạt là khoảng bất định 80% của Bot v0.')
 
 
 def show_overview():
@@ -160,30 +326,157 @@ def show_overview():
         ('Levels tested', f'{len(latest)}/50'),
         ('Solvable', int(latest.solvable.eq('SOLVABLE').sum()) if len(latest) else 0),
         ('Test versions', len(h)),
-        ('Super Hard', tags.count('Super Hard')),
+        ('Super Hard', list(tags.values()).count('SuperHard')),
     ]):
         column.metric(*metric, border=True)
     with st.container(border=True):
         st.subheader('Difficulty progression')
-        difficulty_chart(310)
-        st.caption('Designer target do bạn đặt. Bot estimate và Bot failure % chỉ có ở level đã test.')
+        difficulty_chart(310, 'overview')
+        st.caption(CURVE_NOTE)
     st.subheader('Level status')
     st.dataframe(level_rows(), hide_index=True, width='stretch', height=360)
 
 
 def show_level_manager():
-    heading('Level Manager', 'Chỉnh Difficulty Tag và Target Score cho 50 level.')
-    edit_designer_difficulty()
+    heading('Level Manager', 'Difficulty Tag được đọc thẳng từ level JSON. Muốn đổi tag, sửa trong Level Tool rồi tải JSON lên lại.')
+    files = st.file_uploader('Cập nhật level JSON (không chạy bot)', type=['json'], accept_multiple_files=True)
+    if st.button('Lưu phiên bản level', disabled=not files):
+        saved, failed = 0, []
+        for file in files:
+            try:
+                saved += save_level(*read_level(file.getvalue()))
+            except (ValueError, KeyError, TypeError, ZeroDivisionError) as error:
+                failed.append(f'{file.name} · {error}')
+        st.session_state['level_upload'] = saved, len(files) - saved - len(failed), failed
+        st.rerun()
+    if 'level_upload' in st.session_state:
+        saved, same, failed = st.session_state.pop('level_upload')
+        st.success(f'Đã lưu {saved} phiên bản mới. {same} level không đổi.')
+        for message in failed:
+            st.error(message)
+    st.dataframe(level_rows(), hide_index=True, width='stretch', height=460)
     with st.expander('Kết quả bot và lịch sử theo level'):
         show_level_analysis()
 
 
 def show_difficulty_curve():
-    heading('Difficulty Curve', 'So sánh đường mục tiêu với chỉ số mô phỏng của bot.')
+    heading('Difficulty Curve', 'So sánh ý đồ thiết kế với kết quả bot trên cùng một thang hạng.')
     with st.container(border=True):
-        difficulty_chart(420)
-    with st.expander('Trọng số mô hình dự đoán'):
+        difficulty_chart(420, 'curve')
+        st.caption(CURVE_NOTE)
+    st.caption(f"Công thức: {formula['name']} ({formula['origin']}) · Curve: {curve_rules['name']} ({curve_rules['origin']})")
+    st.subheader('Đối chiếu từng level')
+    only_flagged = st.toggle('Chỉ hiện level lệch rõ')
+    table = compare[compare['Nhận xét'] != ''] if only_flagged else compare
+    columns = ['Level', 'Tag', 'Designed', 'Bot v0', 'Bot cũ', 'Hạng Designed', 'Hạng Bot v0', 'Chênh hạng', 'Nhận xét', 'Trạng thái bot']
+    st.dataframe(table[columns], hide_index=True, width='stretch', height=360, column_config={
+        c: st.column_config.NumberColumn(format='%.0f') for c in ('Hạng Designed', 'Hạng Bot v0', 'Chênh hạng')})
+    st.download_button('Xuất bảng so sánh CSV', compare.to_csv(index=False).encode('utf-8-sig'), 'meowgical_comparison.csv')
+    st.subheader('Chi tiết độ khó của một level')
+    show_breakdown(st.selectbox('Level', list(dm.LEVELS), key='breakdown_level'))
+    with st.expander('Công thức Bot v0'):
+        edit_formula()
+    with st.expander('Quy tắc Designed Curve'):
+        edit_curve()
+    with st.expander('Công thức cũ (giữ để đối chiếu)'):
         edit_model()
+
+
+def show_breakdown(n):
+    row = compare[compare.Level == n].iloc[0]
+    a, b, c, d = st.columns(4)
+    a.metric('Difficulty Tag', row.Tag or '—')
+    b.metric('Designed (tạm)', row.Designed)
+    c.metric('Bot v0 (tạm)', f"{row['Bot v0']:.1f}" if pd.notna(row['Bot v0']) else '—')
+    low, high = row['Số nước thấp nhất'], row['Số nước cao nhất']
+    d.metric('Số nước tối thiểu', '—' if pd.isna(high) else f'{high:.0f}' if low >= high else f'{low:.0f}–{high:.0f}')
+    st.caption(f"Trạng thái bot: {row['Trạng thái bot']} · Phiên bản level: {row['Phiên bản level'] or '—'}")
+    if n not in facts:
+        st.info('Chưa có JSON của level này. Tải lên ở Level Manager.')
+        return
+    f = facts[n]
+    used = ', '.join(f'{name} ({count})' for name, count in f['mechanics'].items() if count) or 'không có'
+    st.write(f"{f['blocks']} khối · {f['exits']} lần thoát · {f['colors']} màu · mật độ {f['density']:.0%} · "
+             f"{f['stuck']:.0%} khối bị kẹt lúc đầu · timer {f['time_limit']:g} giây · mechanic: {used}")
+    if pd.isna(row['Bot v0']):
+        st.info('Chưa có lời giải cho đúng phiên bản level này nên chưa tính được điểm. Chạy lại ở Bot Simulator.')
+        return
+    weight = formula['params']['weights']
+    total = sum(weight.values())
+    st.dataframe(pd.DataFrame([{
+        'Nhóm': name, 'Giá trị': row[name], 'Trung bình các level': pd.to_numeric(compare[name]).mean(),
+        'Trọng số': f'{weight[k] / total:.0%}', 'Điểm đóng góp': round(100 * row[name] * weight[k] / total, 1),
+    } for k, name in dm.GROUPS.items()]), hide_index=True, width='stretch', column_config={
+        'Giá trị': st.column_config.ProgressColumn(min_value=0, max_value=1, format='%.2f'),
+        'Trung bình các level': st.column_config.NumberColumn(format='%.2f')})
+    if row['Nhận xét']:
+        gap = {name: row[name] - pd.to_numeric(compare[name]).mean() for name in dm.GROUPS.values()}
+        name = (max if row['Chênh hạng'] > 0 else min)(gap, key=gap.get)
+        st.warning(f"{row['Nhận xét']}: hạng {row['Hạng Bot v0']:.0f} so với {row['Hạng Designed']:.0f}. "
+                   f"Nhóm lệch nhiều nhất so với trung bình: {name}. Nên chơi thử trước khi sửa level hay công thức.")
+
+
+def pick_version(kind, current):
+    versions = {v['id']: v for v in param_versions(kind)}
+    chosen = st.selectbox('Phiên bản đang dùng', list(versions), index=list(versions).index(current['id']), key='pick:' + kind,
+                          format_func=lambda i: f"#{i} {versions[i]['name']} · {versions[i]['origin']} · {versions[i]['stamp']}")
+    if st.button('Dùng phiên bản này', key='use:' + kind, disabled=chosen == current['id']):
+        saveconfig('active_' + kind, chosen)
+        st.rerun()
+
+
+ORIGINS = ['Giả định ban đầu', 'Hiệu chỉnh từ bot', 'Hiệu chỉnh từ playtest']
+
+
+def edit_formula():
+    pick_version('formula', formula)
+    p = formula['params']
+    st.write('Điểm = 100 × trung bình có trọng số của 4 nhóm, mỗi nhóm từ 0 đến 1. Không dùng Difficulty Tag hay tỷ lệ thắng của bot.')
+    with st.form('formula'):
+        st.caption('Trọng số nhóm')
+        new_weights = {k: c.number_input(name, 0., 100., float(p['weights'][k]), key='w:' + k)
+                       for c, (k, name) in zip(st.columns(4), dm.GROUPS.items())}
+        st.caption('Trọng số mechanic (đang bằng nhau vì chưa có dữ liệu playtest)')
+        mechanics = {k: c.number_input(k, 0., 10., float(p['mechanics'][k]), key='m:' + k)
+                     for c, k in zip(st.columns(5), dm.MECHANICS)}
+        st.caption('Mốc chia thang')
+        labels = {'seconds_per_move': 'Giây mỗi nước', 'ref_exits': 'Lần thoát', 'ref_density': 'Mật độ',
+                  'ref_colors': 'Số màu', 'ref_detour': 'Nước dời thêm / lần thoát'}
+        refs = {k: c.number_input(label, 0., 100., float(p[k]), key='r:' + k)
+                for c, (k, label) in zip(st.columns(5), labels.items())}
+        name = st.text_input('Tên phiên bản mới', f"v{len(param_versions('formula'))}")
+        origin = st.selectbox('Nguồn gốc trọng số', ORIGINS)
+        if st.form_submit_button('Lưu thành phiên bản mới'):
+            params = dict(weights=new_weights, mechanics=mechanics, **refs)
+            errors = dm.formula_errors(params) + ([] if name.strip() else ['Cần đặt tên phiên bản.'])
+            if errors:
+                st.error(' '.join(errors))
+            else:
+                save_version('formula', name.strip(), origin, params)
+                st.rerun()
+
+
+def edit_curve():
+    pick_version('curve', curve_rules)
+    p = curve_rules['params']
+    st.write('Curve được tính từ quy tắc, không nhập điểm riêng cho từng level. Đỉnh Hard và SuperHard lấy từ tag trong JSON.')
+    labels = {'trend_start': 'Xu hướng ở L1', 'trend_end': 'Xu hướng ở L50', 'trend_power': 'Độ cong',
+              'ramp_step': 'Leo mỗi level', 'ramp_cap': 'Leo tối đa', 'valley_big': 'Hạ sau đỉnh lớn',
+              'valley_hard': 'Hạ sau đỉnh Hard', 'peak_main': 'Đỉnh chính', 'peak_superhard': 'Đỉnh SuperHard',
+              'peak_hard': 'Đỉnh Hard', 'peak_bump': 'Nhịp nhỏ'}
+    with st.form('curve'):
+        columns = st.columns(4)
+        params = {k: columns[i % 4].number_input(label, 0., 100., float(p[k]), key='c:' + k)
+                  for i, (k, label) in enumerate(labels.items())}
+        params['main_peaks'] = st.multiselect('Level là đỉnh chính', list(dm.LEVELS), p['main_peaks'])
+        params['bumps'] = st.multiselect('Level là nhịp khó nhỏ', list(dm.LEVELS), p['bumps'])
+        name = st.text_input('Tên phiên bản mới', f"curve {len(param_versions('curve')) + 1}")
+        if st.form_submit_button('Lưu thành phiên bản mới'):
+            if dm.curve_errors(params) or not name.strip():
+                st.error('Cần tên phiên bản và các tham số từ 0 trở lên.')
+            else:
+                save_version('curve', name.strip(), 'Designer', params)
+                st.rerun()
 
 
 def show_playtest():
@@ -198,11 +491,13 @@ def show_playtest():
 
 
 def level_rows():
-    rows=[]
-    for n in range(1,51):
-     rr=latest[latest.levelNumber==n] if len(latest) else pd.DataFrame();r=rr.iloc[0] if len(rr) else {}; w=r.get('average_win'); p=r.get('Predicted'); status='Chưa test' if not len(rr) else 'Kiểm tra solver' if r.get('solvable')!='SOLVABLE' else 'Kiểm tra onboarding' if n<=10 and pd.notna(w) and w<.95 else 'Lệch target — xem xét' if pd.notna(p) and abs(p-target[n-1])>20 else 'Tạm ổn'
-     rows.append({'Level':n,'Tag':tags[n-1],'Tutorial':TUTOR.get(n,''),'Target':target[n-1],'Predicted':p,'Average win %':round(w*100,2) if pd.notna(w) else None,'Status':status})
-    return pd.DataFrame(rows)
+    wins = 100 - pd.to_numeric(compare['Bot thua %'])
+    onboarding = (compare.Level <= 10) & (wins < 95)
+    return compare[['Level', 'Tag', 'Mechanic mới', 'Designed', 'Bot v0']].assign(**{
+        'Average win %': wins.round(2),
+        'Trạng thái bot': compare['Trạng thái bot'],
+        'Nhận xét': compare['Nhận xét'].mask(onboarding, 'Kiểm tra onboarding'),
+    })
 
 
 def show_bot():
@@ -220,41 +515,41 @@ def show_bot():
         secs = d.number_input('Solver seconds', 1, 300, 25)
     st.caption('Tỷ lệ thắng chỉ xuất hiện khi solver có lời giải qua kiểm tra replay và nhóm có lượt mô phỏng hợp lệ.')
 
-    sources = [(f'Level {n:02d}', stored[n]) for n in (sorted(stored) if include_all else selected)]
-    sources += [(file.name, file.getvalue()) for file in files]
-    if st.button('Run bot', type='primary', disabled=not sources):
+    queue = [(f'Level {n:02d}', stored[n]) for n in (sorted(stored) if include_all else selected)]
+    queue += [(file.name, file.getvalue()) for file in files]
+    if st.button('Run bot', type='primary', disabled=not queue):
         bar = st.progress(0, text='Đang chạy bot')
         results = []
-        for index, (name, source) in enumerate(sources, start=1):
+        for index, (name, source) in enumerate(queue, start=1):
             try:
-                src = source.decode('utf-8-sig') if isinstance(source, bytes) else source
-                level = int(json.loads(src)['levelNumber'])
-                if not 1 <= level <= 50:
-                    raise ValueError('Level number phải từ 1 đến 50')
+                level, src = read_level(source)
                 with tempfile.TemporaryDirectory() as tmp:
                     level_file = pathlib.Path(tmp) / 'level.json'
                     level_file.write_text(src, encoding='utf-8')
                     result = analyse(str(level_file), int(runs), float(tact),
                                      cap=int(cap), seconds=float(secs), deep=deep,
                                      prior_paths=stored_paths(level, src))
+                save_level(level, src)
                 save(result, src)
                 results.append(result)
                 route = result['solution_moves']
                 if route is not None:
-                    st.success(f'Level {level} · Đã tìm thấy lời giải trong {route} nước.')
+                    proof = 'đã chứng minh là ngắn nhất' if result['solver'] == 'exact' else f"chưa chắc ngắn nhất, cận dưới {result['moves_lower']}"
+                    st.success(f'Level {level} · Đã tìm thấy lời giải trong {route} nước ({proof}).')
                 elif result['solvable'] == 'UNSOLVABLE':
-                    st.info(f'Level {level} · Đã xét hết mà chưa tìm được lời giải.')
+                    st.info(f'Level {level} · Đã xét hết các trạng thái: level không giải được.')
                 elif result['solver'] == 'timeout':
-                    st.info(f'Level {level} · Hết thời gian tìm kiếm.')
+                    st.info(f'Level {level} · Hết thời gian tìm, chưa biết có giải được không.')
                 else:
-                    st.info(f'Level {level} · Đã chạm giới hạn số trạng thái.')
+                    st.info(f'Level {level} · Đã chạm giới hạn số trạng thái, chưa biết có giải được không.')
             except Exception as error:
                 st.error(f'{name} · {error}')
-            bar.progress(index / len(sources), text=f'Đã xử lý {index}/{len(sources)} tệp')
+            bar.progress(index / len(queue), text=f'Đã xử lý {index}/{len(queue)} tệp')
         if results:
             st.dataframe(pd.DataFrame(results), hide_index=True, column_config={
                 'solution_moves': 'Số nước của lời giải tìm được',
                 'min_moves': 'Số nước tối thiểu đã xác nhận',
+                'moves_lower': 'Cận dưới đã chứng minh',
             })
             st.success('Đã lưu kết quả. Mở Overview để xem biểu đồ mới.')
 
@@ -270,17 +565,6 @@ def edit_model():
     names=['Bot failure: 1 − win (beginner, average ×2, skilled)','Route length: clamp((moves / exits − 1) / 2.5)','Time pressure: clamp(moves × tact / time limit)','Mechanic families in play / 3 (0 at tutorial levels)'];new=[st.slider(k,0,100,int(w)) for k,w in zip(names,weights)];
     if st.button('Save weights'):saveconfig('weights_v2',new);st.rerun()
     st.caption('Đây là điểm tham khảo, chưa hiệu chỉnh bằng playtest người thật. Các lượt mô phỏng dùng cách chọn nước khác nhau có thể cho tỷ lệ thắng và điểm khác nhau trên cùng một level.')
-
-def edit_designer_difficulty():
-    with st.form('designer_difficulty'):
-     t=st.data_editor(pd.DataFrame({'Level':range(1,51),'Tag':tags,'Target':target}),disabled=['Level'],hide_index=True,width='stretch',height=460,column_config={'Tag':st.column_config.SelectboxColumn(options=tag_options,required=True),'Target':st.column_config.NumberColumn(min_value=0,max_value=100,required=True)})
-     if st.form_submit_button('Save designer difficulty'):
-      if t.Tag.isin(tag_options).all() and t.Target.between(0,100).all():
-       with sqlite3.connect(DB) as c:
-        c.executemany('INSERT OR REPLACE INTO config VALUES (?,?)',[('designer_tags',json.dumps(t.Tag.tolist())),('target',json.dumps(t.Target.tolist()))])
-       st.rerun()
-      else:
-       st.error('Mỗi level cần có tag và target từ 0 đến 100.')
 
 def show_data():
     heading('Data Center', 'Nhập kết quả bot, lưu workbook và xuất dữ liệu.')
@@ -300,12 +584,16 @@ def show_data():
     if len(latest):
      buf=io.BytesIO()
      with pd.ExcelWriter(buf,engine='openpyxl') as w:
-      latest.to_excel(w,sheet_name='Bot Result',index=False);h.to_excel(w,sheet_name='Test History',index=False);pd.DataFrame({'Level':range(1,51),'Target':target}).to_excel(w,sheet_name='Target Curve',index=False)
+      latest.to_excel(w,sheet_name='Bot Result',index=False);h.to_excel(w,sheet_name='Test History',index=False);compare.to_excel(w,sheet_name='Comparison',index=False);pd.DataFrame([dict(v,kind=k,params=json.dumps(v['params'])) for k in ('formula','curve') for v in param_versions(k)]).to_excel(w,sheet_name='Versions',index=False)
+      old_target=config('target',None)
+      if old_target:pd.DataFrame({'Level':range(1,51),'Target':old_target}).to_excel(w,sheet_name='Old Target',index=False)
      st.download_button('Export analysis XLSX',buf.getvalue(),'Meowgical_Analysis.xlsx');st.download_button('Export Bot CSV (VN)',latest.to_csv(index=False,decimal=',').encode('utf-8-sig'),'bot_lab.csv');st.dataframe(latest,hide_index=True)
     with sqlite3.connect(DB) as connection:
      snapshot = connection.serialize()
     st.download_button('Tải bản sao SQLite',snapshot,'lab.sqlite3')
 
+
+compare = comparison()
 
 with st.sidebar:
     st.html('<div class="lab-brand"><span class="lab-mark" aria-hidden="true">✦</span>'

@@ -313,23 +313,26 @@ def closed_route(L, path):
     return states if L.done(st) else None
 
 
-def solve(L, cap=60000, seconds=15):
+def solve(L, cap=60000, seconds=15, bound=None):
     """Find a solution. Returns (moves, status, path).
 
     status: "exact"     shortest solution proven (A* with an admissible bound)
             "exhausted" every reachable board was tried: no solution exists
             "found"     a solution was found, but it may not be the shortest
             "search_limit" / "timeout": budget ran out, result unknown
+    bound: optional one-item list, raised to the proven lower bound on the move count.
     """
     deadline = time.monotonic() + seconds
     start_forced, start = forced_exits(L, canonical(L.init))
     if L.done(start):
+        if bound is not None:
+            bound[0] = max(bound[0], len(start_forced))
         return len(start_forced), "exact", start_forced
     budget = [cap]
 
     exact_cap = max(1, int(cap * .3))
     result = astar(L, start, start_forced, exact_cap,
-                   min(deadline, time.monotonic() + seconds * .3), budget)
+                   min(deadline, time.monotonic() + seconds * .3), budget, bound=bound)
     if result[1] in {"exact", "exhausted"}:
         return result
     for width in (20, 60, 200):
@@ -349,9 +352,11 @@ def solve(L, cap=60000, seconds=15):
     return None, ("timeout" if time.monotonic() >= deadline else "search_limit"), []
 
 
-def astar(L, start, prefix, cap, deadline, budget, weight=0):
+def astar(L, start, prefix, cap, deadline, budget, weight=0, bound=None):
     """A* over closed states. weight=0: exact (cost + remaining exits).
-    weight>0: greedy-leaning search that may return a longer solution."""
+    weight>0: greedy-leaning search that may return a longer solution.
+    bound (weight=0 only): no solution can be shorter than the smallest cost + heuristic
+    still open, so every popped rank is a proven lower bound even if the budget runs out."""
     serial = itertools.count()
     h0 = remaining_exits(start)
     heap = [(h0, 0, next(serial), start)]
@@ -359,9 +364,11 @@ def astar(L, start, prefix, cap, deadline, budget, weight=0):
     parent = {}
     expanded = 0
     while heap:
-        _, g, _, st = heapq.heappop(heap)
+        rank, g, _, st = heapq.heappop(heap)
         if best[st] != g:
             continue
+        if bound is not None and not weight:
+            bound[0] = max(bound[0], len(prefix) + rank)
         if L.done(st):
             path = []
             while st in parent:
@@ -532,7 +539,8 @@ def analyse(path,runs=300,tact=2.5,seed=1,cap=60000,seconds=15,deep=False,prior_
             if path_moves is not None:
                 break
     replayed = path_moves
-    solution_moves, how, path_moves = solve(L, cap, seconds)
+    bound = [remaining_exits(L.init)]
+    solution_moves, how, path_moves = solve(L, cap, seconds, bound)
     if replayed is not None:
         replay(L, replayed)
         if how != "exact" and (solution_moves is None or len(replayed) < solution_moves):
@@ -542,7 +550,7 @@ def analyse(path,runs=300,tact=2.5,seed=1,cap=60000,seconds=15,deep=False,prior_
     mm=solution_moves if how=="exact" else None; limit=max(0,int(L.time_limit/tact)); B=L.blocks; D=L.doors
     colors=Counter(b["color"] for b in B); inner=Counter(b["innerColor"] for b in B if b.get("hasLayer")); doors=Counter(d["color"] for d in D)
     playable=L.W*L.H-len(L.blocked)
-    r=dict(level=L.name,levelNumber=data.get("levelNumber"),blocks=len(B),doors=len(D),colors=len(colors.keys()|inner.keys()),board=f"{L.W}x{L.H}",width=L.W,height=L.H,playable_cells=playable,blocked_cells=len(L.blocked),occupied_cells=len(occupied),density=round(len(occupied)/playable,4),timeLimit=L.time_limit,solver=how,min_moves=mm,solution_moves=solution_moves,solution_path=json.dumps(path_moves) if solution_moves is not None else None,slack=round(L.time_limit/(mm*tact),2) if mm else None,required_exits=remaining_exits(L.init),layer=sum(bool(b.get("hasLayer")) for b in B),arrow_h=L.axis.count("Horizontal"),arrow_v=L.axis.count("Vertical"),ice_block=sum(b.get("iceCount",0)>0 for b in B),ice_door=sum(d.get("iceCount",0)>0 for d in D),ice_count=sum(b.get("iceCount",0) for b in B+D),magic=sum(bool(b.get("isMagic")) for b in B),magic_door=sum(bool(d.get("isMagic")) for d in D),key=sum(bool(b.get("isKey")) for b in B),lock=sum(b.get("lockCount",0)>0 for b in B),lock_count=sum(b.get("lockCount",0) for b in B),runs_per_profile=runs,tact=tact)
+    r=dict(level=L.name,levelNumber=data.get("levelNumber"),blocks=len(B),doors=len(D),colors=len(colors.keys()|inner.keys()),board=f"{L.W}x{L.H}",width=L.W,height=L.H,playable_cells=playable,blocked_cells=len(L.blocked),occupied_cells=len(occupied),density=round(len(occupied)/playable,4),timeLimit=L.time_limit,solver=how,min_moves=mm,moves_lower=mm if mm is not None else bound[0],solution_moves=solution_moves,solution_path=json.dumps(path_moves) if solution_moves is not None else None,slack=round(L.time_limit/(mm*tact),2) if mm else None,required_exits=remaining_exits(L.init),layer=sum(bool(b.get("hasLayer")) for b in B),arrow_h=L.axis.count("Horizontal"),arrow_v=L.axis.count("Vertical"),ice_block=sum(b.get("iceCount",0)>0 for b in B),ice_door=sum(d.get("iceCount",0)>0 for d in D),ice_count=sum(b.get("iceCount",0) for b in B+D),magic=sum(bool(b.get("isMagic")) for b in B),magic_door=sum(bool(d.get("isMagic")) for d in D),key=sum(bool(b.get("isKey")) for b in B),lock=sum(b.get("lockCount",0)>0 for b in B),lock_count=sum(b.get("lockCount",0) for b in B),runs_per_profile=runs,tact=tact)
     r["arrow"]=r["arrow_h"]+r["arrow_v"]; r["ice"]=r["ice_block"]+r["ice_door"]
     for c in sorted(colors.keys()|inner.keys()|doors.keys()|set(["Red","Yellow","LightBlue","Purple","LightGreen","Orange","Blue","Green","Pink","Brown","White","Black"])):
         r["block_"+c]=colors[c]; r["layer_"+c]=inner[c]; r["door_"+c]=doors[c]
